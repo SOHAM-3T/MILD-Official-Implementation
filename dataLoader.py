@@ -10,6 +10,29 @@ from typing import List, Tuple, Dict, Optional, Union
 from pathlib import Path
 
 
+
+def pretrain_dataloaders(args):
+    train_dataset = CascadeData(args, args.cascade_train_path)
+    val_dataset = CascadeData(args, args.cascade_path)  # Not use LLM-driven subgraphs.
+
+    dataloaders = {
+        'train': DataLoader(
+            train_dataset,
+            batch_size=args.batch_size,
+            sampler=RandomSampler(train_dataset),
+            pin_memory=True
+        ),
+        'val': DataLoader(
+            val_dataset,
+            batch_size=args.val_batch_size,
+            sampler=SequentialSampler(val_dataset),
+            pin_memory=True
+        )
+    }
+    
+    return dataloaders['train'], dataloaders['val']
+
+
 def tuning_dataloaders(args):
     dataset = CascadeData(args, args.cascade_path)
     lengths = [0.5, 0.5]

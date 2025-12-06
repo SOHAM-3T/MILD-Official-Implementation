@@ -82,7 +82,7 @@ def setup_dataset(args: argparse.Namespace) -> None:
     
     if args.dataset not in dataset_sizes:
         raise ValueError(f"Unsupported dataset: {args.dataset}")
-    
+
     # Add padding tokens [PAD]=0
     args.user_num = dataset_sizes[args.dataset] + 1
     
@@ -90,6 +90,7 @@ def setup_dataset(args: argparse.Namespace) -> None:
     base_path = f'dataset/{args.dataset}'
     args.graphPath = f'{base_path}/graph.txt'
     args.cascade_path = f'{base_path}/cascade_biasatt.json'
+    args.cascade_train_path = f'{base_path}/cascade_train.json'
 
 
 def trans_to_cuda(variable: torch.Tensor) -> torch.Tensor:

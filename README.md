@@ -79,11 +79,24 @@ This pipeline yields an LLM-derived diffusion influence structure that can be us
 
 ## Diffusion prediction
 
-To reproduce our experimental results:
+To reproduce our experimental results, follow the steps below:
 
 **Example: News Dataset**
 
-```python
+### Step 1: Pre-training (Required if not using provided checkpoint)
+
+If you choose not to use our provided pre-trained checkpoint in `checkpoint/` directory, you should first pre-train the model to initialize the model weights. This step saves the model checkpoint to the `checkpoint/{dataset}.bin`, which will be used in the subsequent training process.
+
+```bash
+python pretrain.py --dataset='News'
+```
+
+
+### Step 2: Main Training and Evaluation
+
+If you choose to use our provided checkpoint in the `checkpoint/` directory, you can skip Step 1. Otherwise, after completing pre-training, run the main training script:
+
+```bash
 python main.py --dataset='News'
 ```
 
