@@ -1,55 +1,83 @@
+import logging
 import os
 import time
-import logging
+
 import torch
 import torch.nn as nn
-from utils.Optim import build_optimizer
-from utils.Metric import Metrics
+
 from dataLoader import load_social_graph, tuning_dataloaders
-from utils.config import parse_args, setup
 from model import MILD
+from utils.Metric import Metrics
+from utils.Optim import build_optimizer
+from utils.config import parse_args, save_json, setup
+
+
+def inference(args, model, dataloader, graph, user_embedding, return_attention=False):
+    model.eval()
+    scores = {f"hit@{k}": 0.0 for k in args.metric_k}
+    scores.update({f"map@{k}": 0.0 for k in args.metric_k})
+    n_total_words = 0
+    collected_attention = []
+
+    with torch.no_grad():
+        for batch in dataloader:
+            if return_attention:
+                prediction, label, attn_weights = model(args, batch, graph, user_embedding, return_attention=True)
+                collected_attention.append(attn_weights.detach().cpu())
+            else:
+                prediction, label = model(args, batch, graph, user_embedding)
+            scores_batch, scores_len = Metrics(args).compute_metric(prediction, label.contiguous().view(-1))
+            n_total_words += scores_len
+            for key, value in scores_batch.items():
+                scores[key] += value * scores_len
+
+    if n_total_words > 0:
+        for key in scores:
+            scores[key] /= n_total_words
+
+    if return_attention:
+        return scores, collected_attention
+    return scores
 
 
 def train(args):
-    # 1. Load data
     global best_scores
-    tune_dataloader, test_dataloader = tuning_dataloaders(args)
-    graph = load_social_graph(args).cuda()
+    train_dataloader, val_dataloader, test_dataloader = tuning_dataloaders(args)
+    graph = load_social_graph(args)
+    if graph is not None:
+        graph = graph.to(torch.device(args.device))
+
+    model = MILD(args).to(torch.device(args.device))
     user_embedding = None
 
-    # 2. Build model and optimizers
-    model = MILD(args)
-    model = model.to(args.device)
-
-    # Load pre-trained model checkpoint
-    checkpoint_path = f'checkpoint/{args.dataset}.bin'
+    checkpoint_path = args.load_checkpoint or os.path.join(args.saved_model_path, f"{args.dataset}.bin")
     if os.path.exists(checkpoint_path):
-        checkpoint = torch.load(checkpoint_path, weights_only=True)
-        model.load_state_dict(checkpoint['model_state_dict'])
-        print(f'Loaded pre-trained model from {checkpoint_path}')
+        checkpoint = torch.load(checkpoint_path, map_location=args.device)
+        model.load_state_dict(checkpoint["model_state_dict"])
+        print(f"Loaded checkpoint from {checkpoint_path}")
     else:
-        print(f'No pre-trained model found at {checkpoint_path}, starting from scratch')
+        print(f"No checkpoint found at {checkpoint_path}, starting from scratch")
 
-    t_scores = inference(args, model, test_dataloader, graph, user_embedding)
-    print(' # ----------Pretrain Result---------')
-    for metric in t_scores.keys():
-        print(' ' + metric + ' ' + str(t_scores[metric]))
+    baseline_scores = inference(args, model, test_dataloader, graph, user_embedding)
+    print(" # ----------Initial Result---------")
+    for metric, value in baseline_scores.items():
+        print(f" {metric} {value}")
 
-    num_total_steps = len(tune_dataloader) * args.max_epochs
+    num_total_steps = max(1, len(train_dataloader) * args.max_epochs)
     optimizer, scheduler = build_optimizer(args, model, num_total_steps)
     loss_function = nn.CrossEntropyLoss(ignore_index=0)
 
-
-    # 3. Training
     step = 0
     best_score = args.best_score
+    best_scores = {}
+    no_improve_count = 0
+    fine_tuned_path = os.path.join(args.saved_model_path, f"{args.dataset}_finetuned.bin")
     start_time = time.time()
 
     for epoch in range(args.max_epochs):
-        print('\n[ Training Epoch ', epoch, ']')
-        for batch in tune_dataloader:
+        print(f"\n[ Training Epoch {epoch} ]")
+        for batch in train_dataloader:
             model.train()
-
             pred_user, label = model(args, batch, graph, user_embedding)
             loss = loss_function(pred_user, label)
 
@@ -62,63 +90,56 @@ def train(args):
             if step % args.print_steps == 0:
                 time_per_step = (time.time() - start_time) / max(1, step)
                 remaining_time = time_per_step * (num_total_steps - step)
-                remaining_time = time.strftime('%H:%M:%S', time.gmtime(remaining_time))
-                logging.info(f"Epoch {epoch} step {step} eta {remaining_time}: loss {loss:.3f}")
+                remaining_time = time.strftime("%H:%M:%S", time.gmtime(remaining_time))
+                logging.info("Epoch %s step %s eta %s: loss %.3f", epoch, step, remaining_time, loss.item())
 
-        t_scores = inference(args, model, test_dataloader, graph, user_embedding)
-        print(' # ----------Test Result---------')
-        for metric in t_scores.keys():
-            print(' ' + metric + ' ' + str(t_scores[metric]))
+        val_scores = inference(args, model, val_dataloader, graph, user_embedding)
+        print(" # ----------Validation Result---------")
+        for metric, value in val_scores.items():
+            print(f" {metric} {value}")
 
-        current_score = sum(t_scores.values())
+        current_score = sum(val_scores.values())
         if current_score > best_score:
             best_score = current_score
-            best_scores = t_scores
-
+            best_scores = val_scores
             no_improve_count = 0
+            torch.save({"model_state_dict": model.state_dict(), "epoch": epoch, "metrics": val_scores}, fine_tuned_path)
+            print(" --> Save Fine-tuned Model <-- ")
         else:
             no_improve_count += 1
-            print(f' No improvement for {no_improve_count} epochs')
-            if no_improve_count >= 3:
-                print(' Early stopping triggered')
+            print(f" No improvement for {no_improve_count} epochs")
+            if no_improve_count >= args.early_stop_patience:
+                print(" Early stopping triggered")
                 break
 
-    print('\n #-------Reported Result-------')
-    for metric in best_scores.keys():
-        print(' ' + metric + ' ' + str(best_scores[metric]))
+    if os.path.exists(fine_tuned_path):
+        checkpoint = torch.load(fine_tuned_path, map_location=args.device)
+        model.load_state_dict(checkpoint["model_state_dict"])
 
+    test_scores, attention = inference(args, model, test_dataloader, graph, user_embedding, return_attention=True)
+    print("\n #-------Reported Test Result-------")
+    for metric, value in test_scores.items():
+        print(f" {metric} {value}")
 
-def inference(args, model, dataloader, graph, user_embedding):
-    model.eval()
-    k_list = args.metric_k
-    scores = {}
-    for k in k_list:
-        scores['hit@' + str(k)] = 0
-        scores['map@' + str(k)] = 0
-    n_total_words = 0
-    with torch.no_grad():
-        for batch in dataloader:
-            prediction, label = model(args, batch, graph, user_embedding)
-            scores_batch, scores_len = Metrics(args).compute_metric(prediction, label.contiguous().view(-1))
-            n_total_words += scores_len
-            for k in k_list:
-                scores['hit@' + str(k)] += scores_batch['hit@' + str(k)] * scores_len
-                scores['map@' + str(k)] += scores_batch['map@' + str(k)] * scores_len
-    for k in k_list:
-        scores['hit@' + str(k)] = scores['hit@' + str(k)] / n_total_words
-        scores['map@' + str(k)] = scores['map@' + str(k)] / n_total_words
-
-    return scores
+    if args.save_results:
+        save_json(
+            {
+                "initial": baseline_scores,
+                "validation_best": best_scores,
+                "test": test_scores,
+                "attention_batches": len(attention),
+            },
+            args.prediction_metrics_path,
+        )
 
 
 def main():
     args = parse_args()
     setup(args)
-
     os.makedirs(args.saved_model_path, exist_ok=True)
     logging.info("Training/Testing parameters: %s", args)
     train(args)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

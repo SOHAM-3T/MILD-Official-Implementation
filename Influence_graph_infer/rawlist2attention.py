@@ -1,137 +1,110 @@
+import argparse
 import ast
 import json
 import re
+from pathlib import Path
+from typing import Dict, Iterable, List, Sequence
 
 
-def fix_string(s):
-    """
-    Preprocess a raw string that should contain a list of edge pairs.
-    - Removes common noise tokens (null/none/error)
-    - Extracts the first occurrence of a nested list pattern [[...]]
-    - Fixes common punctuation issues
-    - Returns a sanitized string representation of the list, or "" if invalid
-    """
-    if "null" in s:
-        s=s.replace("null", '')
-    elif "none" in s:
-        s=s.replace("none", '')
-    elif "error" in s:
-        s=s.replace("error", '')
-
-    match = re.search(r'(\[\[.*?\]\])', s)
-
-    if "true" in s or "false" in s:
-        match=""
+def parse_args():
+    parser = argparse.ArgumentParser(description="Convert raw LLM prompt outputs into cascade_biasatt.json")
+    parser.add_argument("--dataset", required=True, choices=["News", "Weibo"])
+    parser.add_argument("--base-dir", default="dataset")
+    parser.add_argument("--input", default=None, help="Prompt output file override")
+    parser.add_argument("--output", default=None, help="Final cascade_biasatt output path override")
+    return parser.parse_args()
 
 
-    if match:
-        temps = match.group(1)
-        temps = temps.replace(',,',',')
-        temps = temps.replace('[,', '[None,').replace(',]', ', None]')
-
-    else:
-        temps=""
-    return temps
-
-def filter_numeric_sublists(input_list):
-    """
-    Keep only sublists where all elements are numeric strings.
-    """
-    filtered_list = []
-    
-    for sublist in input_list:
-        if all(element.isdigit() for element in sublist):
-            filtered_list.append(sublist)
-    
-    return filtered_list
+def dataset_paths(base_dir: str, dataset: str) -> Dict[str, Path]:
+    base = Path(base_dir) / dataset
+    return {
+        "input": base / "prompt" / "prompt_with_outputs.json",
+        "output": base / "cascade_biasatt.json",
+    }
 
 
-def convert_and_merge_lists(string_list):
-    """
-    Convert a list of raw strings into a merged, unique list of integer pairs.
-    Steps:
-    - Sanitize each string via fix_string
-    - Parse into lists safely via ast.literal_eval
-    - Filter out invalid entries containing None/empty
-    - Coerce numeric strings to integers, fallback by filtering numeric sublists
-    - Deduplicate while preserving insertion order
-    """
-    # Initialize an empty set for unique elements and an empty list for the merged result
-    unique_elements = set()
-    merged_list = []
+def load_json(path: Path):
+    with path.open("r", encoding="utf-8") as handle:
+        return json.load(handle)
 
-    for s in string_list:
-        # Safely convert the string representation to a list
-        s=fix_string(s)
-        if s=="":
+
+def normalize_output_string(raw: str) -> str:
+    if raw is None:
+        return ""
+    cleaned = raw.strip()
+    cleaned = cleaned.replace("null", "").replace("none", "").replace("error", "")
+    if "true" in cleaned.lower() or "false" in cleaned.lower():
+        return ""
+    match = re.search(r"(\[\[.*\]\])", cleaned)
+    return match.group(1) if match else ""
+
+
+def parse_output_edges(raw: str) -> List[List[str]]:
+    normalized = normalize_output_string(raw)
+    if not normalized:
+        return []
+    try:
+        parsed = ast.literal_eval(normalized)
+    except (ValueError, SyntaxError):
+        return []
+
+    edges = []
+    for edge in parsed:
+        if not isinstance(edge, (list, tuple)) or len(edge) != 2:
             continue
-        
-        # Debug visibility for problematic cases can be enabled if needed
-        # print(s)
-        current_list = ast.literal_eval(s)
-        for sublist in current_list:
-            # Use a tuple to represent the sublist for uniqueness
-            if None in sublist or '' in sublist:
-                continue
-            try:
-                # Try to convert to int if possible
-                sublist_as_strings = [int(element) for element in sublist]
-            except ValueError:
-                # If conversion fails, keep it as a string
-                filtered_str = filter_numeric_sublists(sublist)
-                sublist_as_strings = [int(element) for element in filtered_str]
-            sublist_tuple = tuple(sublist_as_strings)
-            if sublist_tuple not in unique_elements:
-                unique_elements.add(sublist_tuple)
-                merged_list.append(sublist_as_strings)
-
-    return merged_list
-
-def filter_sublists(Y, X):
-    """
-    Filter sublists Y, keeping only those where all elements are in X.
-    """
-    filtered_Y = []
-
-    for sublist in Y:
-        # Check if all elements in the sublist are in X
-        if all(element in X for element in sublist):
-            filtered_Y.append(sublist)
-
-    return filtered_Y
+        src, tgt = str(edge[0]), str(edge[1])
+        if src.isdigit() and tgt.isdigit():
+            edges.append([src, tgt])
+    return edges
 
 
-def data_to_json(out_data, file_path):
-    """
-    Save data to a JSON file with UTF-8 encoding and pretty formatting.
-    """
-    with open(file_path, 'w', encoding='utf-8') as file:
-        json.dump(out_data, file, ensure_ascii=False, indent=4)
+def dedupe_edges(edges: Iterable[Sequence[str]], cascade_ids: Sequence[int]) -> List[List[str]]:
+    valid_ids = {str(item) for item in cascade_ids}
+    merged = []
+    seen = set()
+    for src, tgt in edges:
+        edge = (str(src), str(tgt))
+        if edge[0] not in valid_ids or edge[1] not in valid_ids:
+            continue
+        if edge not in seen:
+            seen.add(edge)
+            merged.append([edge[0], edge[1]])
+    return merged
+
+
+def build_bias_attention_records(prompt_outputs: List[Dict]) -> List[Dict]:
+    records = []
+    for index, cascade_record in enumerate(prompt_outputs):
+        raw_edges = []
+        for prompt in cascade_record.get("prompt", []):
+            raw_edges.extend(parse_output_edges(prompt.get("output", "")))
+
+        records.append(
+            {
+                "cascade": cascade_record["cascade"],
+                "timestamp": cascade_record.get("timestamp", []),
+                "prompt": cascade_record.get("prompt", []),
+                "bias_att": dedupe_edges(raw_edges, cascade_record["cascade"]),
+                "gt": cascade_record.get("gt", []),
+            }
+        )
+        print(f"built bias_att for cascade {index}")
+    return records
+
 
 def main():
-    """
-    Read raw list outputs, clean and merge into attention edge lists, then save.
-    """
-    input_path = "dataset/News/final_cascade_w_biasatt.json"
-    output_path = 'dataset/News/cascade_w_biasatt.json'
+    args = parse_args()
+    paths = dataset_paths(args.base_dir, args.dataset)
+    input_path = Path(args.input) if args.input else paths["input"]
+    output_path = Path(args.output) if args.output else paths["output"]
 
-    with open(input_path, 'r', encoding='utf-8') as json_file:
-        data = json.load(json_file)
-
-    print("Loading data...")
-
-    Dic=[]
-    for d in data:
-        dic={}
-        merged_list = convert_and_merge_lists(d["response"])
-        filtered_list = filter_sublists(merged_list, d["cascade"])
-        dic["cascade"]=d["cascade"]
-        dic["timestamp"]=d["timestamp"]
-        dic["bias_att"]=filtered_list
-        Dic.append(dic)
-
-    data_to_json(Dic, output_path)
+    prompt_outputs = load_json(input_path)
+    records = build_bias_attention_records(prompt_outputs)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as handle:
+        json.dump(records, handle, ensure_ascii=False, indent=2)
+    print(f"saved cascade bias attention to {output_path}")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

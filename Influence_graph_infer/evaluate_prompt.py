@@ -1,268 +1,145 @@
-import os
-from openai import OpenAI
-import openai
+import argparse
 import json
-import networkx as nx
-import matplotlib.pyplot as plt
+import os
 import re
-from collections import Counter
-import ast
+from pathlib import Path
+from typing import Dict, List
 
-# Configuration
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-
+from openai import OpenAI
 
 
-def load_json(file_path):
-    """
-    Load data from a JSON file.
-    
-    Args:
-        file_path (str): Path to the JSON file
-        
-    Returns:
-        dict: Loaded JSON data
-    """
-    with open(file_path, 'r', encoding='utf-8') as file:
-        data = json.load(file)
-    return data
+SYSTEM_PROMPT = (
+    "Please identify all possible pairs of users that may have influence, considering the reply timeline, "
+    "potential influence paths, user influence and activity levels, and user reply content. "
+    "Note: 1. Earlier participants in the timeline should not be influenced by later participants. "
+    "2. Only analyze influence among the given user IDs. "
+    "Return only a standard Python-style list in the form [[src, tgt], ...]."
+)
 
 
-def get_gpt_answer(t_prompt):
-    """
-    Get answer from GPT-4o model for influence prediction.
-    
-    Args:
-        t_prompt (str): The input prompt for the model
-        
-    Returns:
-        str: Model's response as a string
-    """
-    client = OpenAI(api_key=OPENAI_API_KEY, base_url="https://openkey.cloud/v1")
-    
+def parse_args():
+    parser = argparse.ArgumentParser(description="Run LLM inference for MILD prompts")
+    parser.add_argument("--dataset", required=True, choices=["News", "Weibo"])
+    parser.add_argument("--base-dir", default="dataset")
+    parser.add_argument("--prompt-file", default=None)
+    parser.add_argument("--gt-file", default=None)
+    parser.add_argument("--output", default=None)
+    parser.add_argument("--model", default="gpt-4o")
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL"))
+    parser.add_argument("--api-key", default=os.getenv("OPENAI_API_KEY"))
+    return parser.parse_args()
+
+
+def dataset_paths(base_dir: str, dataset: str) -> Dict[str, Path]:
+    base = Path(base_dir) / dataset
+    return {
+        "prompt": base / "prompt" / "our_path_w_all.json",
+        "gt": base / "gt.json",
+        "output": base / "prompt" / "prompt_with_outputs.json",
+    }
+
+
+def load_json(path: Path):
+    with path.open("r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def client_from_args(args) -> OpenAI:
+    kwargs = {"api_key": args.api_key}
+    if args.base_url:
+        kwargs["base_url"] = args.base_url
+    return OpenAI(**kwargs)
+
+
+def clean_and_validate_json(output: str):
+    output = re.sub(r"[\x00-\x1F\x7F]", "", output)
+    output = re.sub(r"\s+", " ", output).strip()
+    output = output.replace("'", '"')
+    try:
+        return json.loads(output)
+    except json.JSONDecodeError:
+        match = re.search(r"(\[\[.*\]\])", output)
+        if not match:
+            return None
+        try:
+            return json.loads(match.group(1).replace("'", '"'))
+        except json.JSONDecodeError:
+            return None
+
+
+def fallback_edges(prompt_input: str) -> str:
+    match = re.search(r"Reply timeline based on user IDs:\s*(\[[^\]]+\])", prompt_input)
+    if not match:
+        return "[]"
+    try:
+        timeline = json.loads(match.group(1).replace("'", '"'))
+    except json.JSONDecodeError:
+        return "[]"
+    return json.dumps([[timeline[idx], timeline[idx + 1]] for idx in range(len(timeline) - 1)])
+
+
+def get_model_answer(client: OpenAI, model: str, prompt_input: str, temperature: float) -> str:
     try:
         completion = client.chat.completions.create(
-            model="gpt-4o",
-            stream=False,
+            model=model,
             messages=[
-                {"role": "system", "content": "请你找出所有可能存在影响的用户对，尽可能多，结合回复时间顺序，潜在影响路径，用户影响力和活跃度，用户回复内容。注意1.在回复时间顺序中更早回复的用户不会被更晚的用户影响，2.只分析给定user id之间的影响。使用标准list格式，禁止回答任何文字，用user id组成用户对，回答格式如下：[[..,..],..]。"},
-                {"role": "user", "content": t_prompt}
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": prompt_input},
             ],
-            temperature=0
+            temperature=temperature,
         )
-        answer = completion.choices[0].message.content
-        return answer
-        
-    except openai.BadRequestError as e:
-        print(f"Error 400: {e}")
-        # Fallback: extract user sequence from prompt and create sequential pairs
-        match = re.search(r'回复时间顺序:(.*?)。', t_prompt)
-        if match:
-            answer_t = match.group(1)
-            try:
-                current_list = ast.literal_eval(answer_t)
-                answer = []
-                for i in range(len(current_list)-1):
-                    answer.append([current_list[i], current_list[i+1]])
-                return str(answer)
-            except (ValueError, SyntaxError):
-                return "[]"
-        return "[]"
+        return completion.choices[0].message.content or "[]"
+    except Exception:
+        return fallback_edges(prompt_input)
 
 
+def evaluate_prompts(prompt_data: List[Dict], ground_truth: List[Dict], client: OpenAI, model: str, temperature: float):
+    gt_lookup = {
+        tuple(item["cascade"]): {"gt": item.get("gt", []), "timestamp": item.get("timestamp", [])}
+        for item in ground_truth
+    }
 
-def append_to_json(out_data, file_path):
-    """
-    Append new data to an existing JSON file.
-    
-    Args:
-        out_data (dict): Data to append
-        file_path (str): Path to the JSON file
-    """
-    with open(file_path, "r", encoding="utf-8") as f:
-        old_data = json.load(f)
-        old_data.append(out_data)
-    with open(file_path, "w", encoding="utf-8") as f:
-        json.dump(old_data, f, ensure_ascii=False, indent=4)
+    results = []
+    for index, cascade_record in enumerate(prompt_data):
+        key = tuple(cascade_record["cascade"])
+        gt_record = gt_lookup.get(key, {"gt": [], "timestamp": cascade_record.get("timestamp", [])})
+        updated_prompts = []
+        for prompt in cascade_record["prompt"]:
+            answer = get_model_answer(client, model, prompt["input"], temperature)
+            prompt = dict(prompt)
+            prompt["output"] = answer
+            updated_prompts.append(prompt)
 
-
-def clean_and_validate_json(output):
-    """
-    Clean and validate JSON string from model output.
-    
-    Args:
-        output (str): Raw output string from the model
-        
-    Returns:
-        dict or None: Parsed JSON object or None if parsing fails
-    """
-    # Remove control characters
-    output = re.sub(r'[\x00-\x1F\x7F]', '', output)
-    # Normalize whitespace
-    output = re.sub(r'\s+', ' ', output).strip()
-    # Replace single quotes with double quotes
-    output = output.replace("'", '"')
-    # Fix unquoted keys
-    output = re.sub(r'(\w+)\s*:\s*([^",{}\[\]]+)', r'"\1": "\2"', output)
-    
-    try:
-        json_obj = json.loads(output)
-        return json_obj
-    except json.JSONDecodeError:
-        return None
-
-
-def merge_answer(predict_diffusion, answer):
-    """
-    Merge new influence edges from model answer into existing predictions.
-    
-    Args:
-        predict_diffusion (list): List of existing predicted influence edges
-        answer (str): Model's answer as JSON string
-        
-    Returns:
-        list: Updated list of predicted influence edges
-    """
-    json_str = answer
-    try:
-        edges_dict = json.loads(json_str)
-    except json.JSONDecodeError:
-        edges_dict = clean_and_validate_json(json_str)
-    
-    if edges_dict:
-        for edge in edges_dict:
-            try:
-                t_edge = [str(edge[0]), str(edge[1])]
-                if t_edge not in predict_diffusion:
-                    predict_diffusion.append(t_edge)
-            except (IndexError, TypeError) as e:
-                print(f"Error processing edge {edge}: {e}")
-        return predict_diffusion
-    else:
-        return predict_diffusion
-
-
-    
-
-def save_json(out_data, file_path):
-    """
-    Save data to a JSON file.
-    
-    Args:
-        out_data (dict): Data to save
-        file_path (str): Path to the output JSON file
-    """
-    with open(file_path, 'w', encoding='utf-8') as file:
-        json.dump(out_data, file, ensure_ascii=False, indent=4)
-
-def get_accuracy(predict_diffusion, gt):
-    """
-    Calculate accuracy of predicted influence edges against ground truth.
-    
-    Args:
-        predict_diffusion (list): List of predicted influence edges
-        gt (list): List of ground truth influence edges
-        
-    Returns:
-        float or None: Accuracy score or None if no ground truth
-    """
-    if len(gt) == 0:
-        return None
-    
-    num_correct = 0
-    for edge in gt:
-        if edge in predict_diffusion:
-            num_correct += 1
-    
-    accuracy = num_correct / len(gt)
-    return accuracy
+        results.append(
+            {
+                "cascade": cascade_record["cascade"],
+                "timestamp": cascade_record.get("timestamp", gt_record.get("timestamp", [])),
+                "prompt": updated_prompts,
+                "gt": gt_record.get("gt", []),
+            }
+        )
+        print(f"evaluated cascade {index}")
+    return results
 
 
 def main():
-    """
-    Main function to evaluate prompt-based influence prediction.
-    
-    This function loads prompts and ground truth data, processes each cascade
-    through the GPT model, and calculates accuracy metrics.
-    """
-    # Configuration - file paths
-    prompt_path = 'dataset/News/prompt/our_path_w_all.json'
-    gt_path = "dataset/News/gt.json"
-    output_file = 'dataset/News/final_cascade_w_biasatt.json'
-    
-    # Load data
-    print("Loading data...")
-    prompt = load_json(prompt_path)
-    ground_truth = load_json(gt_path)
-    
-    print(f"Loaded {len(prompt)} prompt entries")
-    
-    # Initialize tracking variables
-    accuracies = []
-    processed_count = 0
-    
-    # Process each cascade
-    for j in range(len(prompt)):
-        # Check if cascade matches between prompt and ground truth
-        if prompt[j]["cascade"] == ground_truth[j]["cascade"] and ground_truth[j]["gt"]:
-            print(f"Processing cascade {j}")
-            
-            # Initialize result dictionary
-            result_dict = {
-                "cascade": ground_truth[j]["cascade"],
-                "timestamp": ground_truth[j]["timestamp"],
-                "prompt": [],
-                "bias_att": [],
-                "gt": ground_truth[j]["gt"]
-            }
-            
-            cascade_prompt = prompt[j]["prompt"]
-            gt = ground_truth[j]["gt"]
-            predict_diffusion = []
-            
-            # Process each prompt in the cascade
-            for i, prompt_data in enumerate(cascade_prompt):
-                t_prompt = prompt_data["input"]
-                answer = get_gpt_answer(t_prompt)
-                
-                if answer:
-                    # Merge new predictions
-                    predict_diffusion = merge_answer(predict_diffusion, answer)
-                    
-                    # Store prompt and response
-                    prompt_result = {
-                        "input": t_prompt,
-                        "output": answer
-                    }
-                    result_dict["prompt"].append(prompt_result)
-            
-            # Store final predictions
-            result_dict["bias_att"] = predict_diffusion
-            
-            # Save individual result
-            append_to_json(result_dict, output_file)
-            
-            # Calculate and store accuracy
-            accuracy = get_accuracy(predict_diffusion, gt)
-            if accuracy is not None:
-                print(f"Cascade {j} accuracy: {accuracy:.4f}")
-                accuracies.append(accuracy)
-                processed_count += 1
-        else:
-            print(f"Dataset mismatch at index {j} - skipping")
-    
-    # Print final results
-    print(f"\nProcessed {processed_count} cascades")
-    print(f"Total accuracy entries: {len(accuracies)}")
-    
-    if accuracies:
-        overall_accuracy = sum(accuracies) / len(accuracies)
-        print(f"Overall accuracy: {overall_accuracy:.4f}")
-    else:
-        print("No valid accuracy measurements obtained")
+    args = parse_args()
+    paths = dataset_paths(args.base_dir, args.dataset)
+    prompt_path = Path(args.prompt_file) if args.prompt_file else paths["prompt"]
+    gt_path = Path(args.gt_file) if args.gt_file else paths["gt"]
+    output_path = Path(args.output) if args.output else paths["output"]
+
+    prompt_data = load_json(prompt_path)
+    ground_truth = load_json(gt_path) if gt_path.exists() else []
+    client = client_from_args(args)
+
+    results = evaluate_prompts(prompt_data, ground_truth, client, args.model, args.temperature)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as handle:
+        json.dump(results, handle, ensure_ascii=False, indent=2)
+    print(f"saved prompt outputs to {output_path}")
 
 
 if __name__ == "__main__":
     main()
-
-

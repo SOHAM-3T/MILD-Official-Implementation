@@ -14,9 +14,11 @@ class Metrics(object):
         y_prob_valid = y_prob[valid_mask]
         y_true_valid = y_true[valid_mask]
         scores_len = valid_mask.sum().item()
+        if scores_len == 0:
+            return {f'hit@{k}': 0.0 for k in self.k_list} | {f'map@{k}': 0.0 for k in self.k_list}, 0
 
         # Get top-k predictions for all samples at once
-        top_k_values, top_k_indices = torch.topk(y_prob_valid, k=max(self.k_list), dim=1)
+        _, top_k_indices = torch.topk(y_prob_valid, k=max(self.k_list), dim=1)
         
         scores = {}
         for k in self.k_list:

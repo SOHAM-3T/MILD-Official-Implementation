@@ -1,0 +1,42 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# Jupyter / local metadata
+.ipynb_checkpoints/
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Logs
+*.log
+
+# Model checkpoints
+checkpoint/*.bin
+checkpoint/*.pt
+checkpoint/*.pth
+
+# Generated evaluation outputs
+dataset/*/structure_metrics.json
+
+# Generated prompt pipeline outputs
+dataset/*/prompt/our_path_w_all.json
+dataset/*/prompt/prompt_with_outputs.json
+
+# Optional: ignore local temp exports
+tmp/
+temp/

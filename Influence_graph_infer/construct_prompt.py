@@ -1,275 +1,282 @@
-import pandas as pd
-import numpy as np
-import pickle
-import os
-import networkx as nx
-import re
-
+import argparse
 import json
+import re
+from pathlib import Path
+from typing import Dict, List
 
-from textrank4zh import TextRank4Keyword, TextRank4Sentence
+import networkx as nx
+
+if not hasattr(nx, "from_numpy_matrix") and hasattr(nx, "from_numpy_array"):
+    # textrank4zh still calls the removed NetworkX 2.x API.
+    nx.from_numpy_matrix = nx.from_numpy_array
+
+try:
+    from textrank4zh import TextRank4Sentence
+except ImportError:  # pragma: no cover - optional dependency
+    TextRank4Sentence = None
 
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="Construct MILD prompts from cascade data")
+    parser.add_argument("--dataset", required=True, choices=["News", "Weibo"])
+    parser.add_argument("--base-dir", default="dataset", help="Dataset root directory")
+    parser.add_argument("--max-cascade-len", type=int, default=200)
+    parser.add_argument("--path-length-threshold", type=int, default=3)
+    parser.add_argument("--dense-graph-cutoff", type=int, default=300)
+    parser.add_argument(
+        "--path-strategy",
+        choices=["auto", "shortest", "simple"],
+        default="auto",
+        help="Path expansion strategy. 'shortest' is the safest option for large cascades.",
+    )
+    parser.add_argument("--output", default=None, help="Output prompt file path override")
+    return parser.parse_args()
 
 
+def dataset_paths(base_dir: str, dataset: str) -> Dict[str, Path]:
+    base = Path(base_dir) / dataset
+    return {
+        "graph": base / "graph.txt",
+        "cooccurrence": base / "cooccurance_edges.txt",
+        "filtered_tweets": base / "filtered_tweets.json",
+        "profiles": base / "augmented_user_profile.json",
+        "output": base / "prompt" / "our_path_w_all.json",
+    }
 
-def create_DAG(filename1, filename2):
-    DAG = nx.DiGraph()
-    # i = 0
-    with open(filename1, 'r') as file:
-        for line in file:
-            start_node, end_node = line.strip().split('/t')
-            DAG.add_edge(end_node, start_node)
-    with open(filename2, 'r') as file:
-        for line in file:
-            start_node, end_node,_ = line.strip().split('/t')
-            if start_node=='user1':
+
+def load_json(path: Path):
+    with path.open("r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def create_graph(graph_path: Path, cooccurrence_path: Path) -> nx.DiGraph:
+    graph = nx.DiGraph()
+    with graph_path.open("r", encoding="utf-8") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line:
                 continue
-            DAG.add_edge(start_node, end_node)
-            DAG.add_edge(end_node, start_node)
-    return DAG
+            src, tgt = line.split("\t")[:2]
+            graph.add_edge(src, tgt)
+
+    with cooccurrence_path.open("r", encoding="utf-8") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line:
+                continue
+            parts = line.split("\t")
+            if len(parts) < 2 or parts[0] == "user1":
+                continue
+            src, tgt = parts[:2]
+            graph.add_edge(src, tgt)
+            graph.add_edge(tgt, src)
+    return graph
 
 
-def bfs_single_source_paths(G, start_node):
-    all_edge=[]
-    try:
-        paths = []
-        shortest_paths = nx.single_source_shortest_path(G, start_node)
-        print(len(G.edges))
-        if len(shortest_paths)>20:
-            for target, path in shortest_paths.items():
-                if len(path) >=3:
-                    all_edge.extend(path)
-                    paths.append(path)
-                    if len(G.edges)<300:  # 300 for weibo, 200 for news can reproduce
-                        pa = [p for p in nx.all_simple_paths(G, start_node, target)]
-                    else:
-                        pa = [p for p in nx.all_shortest_paths(G, start_node, target)]
-                    if len(pa)>1:
-                        for p in pa:
-                            if p != path:
-                                # add long path number
-                                all_edge.extend(p)
-                                paths.append(p)
-            for target, path in shortest_paths.items():
-                if len(path) == 2:
-                    if path[1] not in all_edge:
-                        paths.append(path)
-        else:
-            for target, path in shortest_paths.items():
-                if len(path) >=2:
-                    paths.append(path)          
-        return paths
-    except nx.NetworkXNoPath:
-        None
-        
-        
+def bfs_single_source_paths(
+    graph: nx.DiGraph,
+    start_node: str,
+    dense_graph_cutoff: int,
+    length_threshold: int,
+    path_strategy: str,
+) -> List[List[str]]:
+    if start_node not in graph:
+        return []
+
+    all_edge_nodes = set()
+    paths = []
+    shortest_paths = nx.single_source_shortest_path(graph, start_node)
+
+    if len(shortest_paths) > 20:
+        for target, path in shortest_paths.items():
+            if len(path) >= length_threshold:
+                all_edge_nodes.update(path)
+                paths.append(path)
+                use_simple_paths = path_strategy == "simple" or (
+                    path_strategy == "auto" and len(graph.edges) < dense_graph_cutoff
+                )
+                if use_simple_paths:
+                    candidate_paths = list(nx.all_simple_paths(graph, start_node, target))
+                else:
+                    candidate_paths = list(nx.all_shortest_paths(graph, start_node, target))
+                for candidate in candidate_paths:
+                    if candidate != path:
+                        all_edge_nodes.update(candidate)
+                        paths.append(candidate)
+        for target, path in shortest_paths.items():
+            if len(path) == 2 and path[1] not in all_edge_nodes:
+                paths.append(path)
+    else:
+        for _, path in shortest_paths.items():
+            if len(path) >= 2:
+                paths.append(path)
+
+    deduped = []
+    seen = set()
+    for path in paths:
+        key = tuple(path)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(path)
+    return deduped
 
 
-
-def convert_name_to_useid(profile):
-    convert_id = {}
-    for user_id, attributes in profile.items():
-        # Create the new field "useid"
-        if "# name" in attributes.keys():
-            name = attributes["# name"]
-            convert_id[name] = user_id  
-    return convert_id
-
-
-def split_path(cascade_path, max_length=5):
+def split_path(cascade_path: List[str], max_length: int = 5) -> List[List[str]]:
     chunks = []
-    for i in range(0, len(cascade_path), max_length - 1):
-        # Create a chunk of maximum length, ensuring overlap
-        chunk = cascade_path[i:i + max_length]
-        if len(chunk)>1:
+    for idx in range(0, len(cascade_path), max_length - 1):
+        chunk = cascade_path[idx : idx + max_length]
+        if len(chunk) > 1:
             chunks.append(chunk)
     return chunks
 
-def replace_username_with_id(text, user_id_dict):
-    # Extract the username between @ and :
-    match = re.search(r'@(/w+):', text)
-    if match:
+
+def profile_name_to_id(profile: Dict[str, Dict[str, str]]) -> Dict[str, str]:
+    mapping = {}
+    for user_id, attributes in profile.items():
+        name = attributes.get("# name")
+        if name:
+            mapping[name] = user_id
+    return mapping
+
+
+def replace_username_with_id(text: str, user_id_dict: Dict[str, str]) -> str:
+    def repl(match):
         username = match.group(1)
-        # Look up the username in the dictionary
         user_id = user_id_dict.get(username)
-        if user_id:
-            # Replace the username with the user ID
-            text = text.replace(f"@{username}:", f"支持'{user_id}'的言论")
-        else:
-            text = re.sub(r'@/w+:', '', text)
-    return text
+        return f"supports user '{user_id}'" if user_id else ""
 
-def textrank(text):
-    # tr4w.analyze(text=text, lower=True, window=100)
+    return re.sub(r"@([^:\s]+):", repl, text)
+
+
+def textrank(text: str) -> str:
+    if not text:
+        return ""
+    if TextRank4Sentence is None:
+        return text.split("//")[0].strip()
     tr4s = TextRank4Sentence()
-    tr4s.analyze(text=text, lower=True, source = 'all_filters')
+    tr4s.analyze(text=text, lower=True, source="all_filters")
+    sentences = tr4s.get_key_sentences(num=1)
+    return sentences[0].sentence if sentences else text
 
-    for sentence in tr4s.get_key_sentences(num=1):
-        return sentence.sentence
 
-def extract_keysentence(input_string,name_id_dict):
+def extract_key_sentence(input_string: str, name_id_dict: Dict[str, str]) -> str:
+    if not input_string:
+        return ""
     input_string = input_string.replace("转发微博", "支持")
+    text = textrank(input_string)
+    return replace_username_with_id(text, name_id_dict)
 
-    first_slash_index = input_string.find("//")
 
-    if first_slash_index == -1:
-        text = textrank(input_string)
-        if text:
-            text = replace_username_with_id(text, name_id_dict)
-            return text
-        else:
-            input_string = replace_username_with_id(input_string, name_id_dict)
-            return input_string
+def cascade_content(data: Dict, max_cascade_len: int):
+    users = [int(data["original user"])]
+    timestamps = [data["post time"]]
+    user_content = {str(data["original user"]): data.get("content", "")}
 
-    first_part = input_string[:first_slash_index]
-
-    if first_part:
-        text = textrank(first_part)
-        if text:
-            text = replace_username_with_id(text, name_id_dict)
-            return text
-        else:
-            first_part = replace_username_with_id(first_part, name_id_dict)
-            return first_part
-    else:
-        remaining_string = input_string[first_slash_index+2:]
-        second_slash_index = remaining_string.find("//")
-        if second_slash_index == -1:
-            text=textrank(remaining_string)
-            if text:
-                text = replace_username_with_id(text, name_id_dict)
-                return text
-            else:
-                remaining_string = replace_username_with_id(remaining_string, name_id_dict)
-                return remaining_string
-        
-        second_part = remaining_string[:second_slash_index]
-        text = textrank(second_part)
-        if text:
-            text = replace_username_with_id(text, name_id_dict)
-            return text
-        else:
-            second_part = replace_username_with_id(second_part, name_id_dict)
-            return second_part
-    
-def cascade_content(data):
-    users = []
-    time = []
-    user=data["original user"]
-    users.append(int(user))
-    time.append(data["post time"])
-
-    user_content_dic={}
-    user_content_dic[user]=data.get("content")
-    flag = 0
-    for cascade in data.get("cascade", []):
-        flag+=1
+    for index, cascade in enumerate(data.get("cascade", [])):
+        if index >= max_cascade_len:
+            break
         user = cascade["user"]
         users.append(int(user))
-        time.append(cascade["time"])
+        timestamps.append(cascade["time"])
+        user_content[str(user)] = cascade.get("content", "")
+    return users, timestamps, user_content
 
-        content = cascade.get("content")
-        user_content_dic[user]=content
-        if flag >= 200:
-            break
 
-    return users, time, user_content_dic
-
-def cascade_path(DAG, users, data):
-    temp=[]
-    for user in users:
-        user=str(user)
-        temp.append(user)
-
-    t_G=DAG.subgraph(temp)
-    paths=bfs_single_source_paths(t_G,data.get("original user"))
-    return temp, paths
-
-def construct_prompt(users,name_id_dict, user_content_dic, paths, profile):
-    dic_list=[]
+def construct_prompt_records(users, name_id_dict, user_content, paths, profile):
+    prompt_records = []
+    str_users = [str(user) for user in users]
 
     for path in paths:
-        order = [str(item) for item in users if str(item) in path]
-        input='由用户id组成的回复时间顺序:'+str(order)+'。'
-        input+='潜在影响路径:'+str(path)+'。'
-        comments="每个用户发表内容:"
-        for node in path: 
-            input = input + f'{node}:影响力{profile[node]["# influence ability"]},活跃度{profile[node]["# active level"]}。'
-            
-            content = extract_keysentence(user_content_dic[node],name_id_dict)
-            input = input + f'{node}说{content}。'
+        order = [user_id for user_id in str_users if user_id in path]
+        prompt = f"Reply timeline based on user IDs: {order}. "
+        prompt += f"Potential influence path: {path}. "
+        prompt += "User influence and activity levels: "
+        for node in path:
+            node_profile = profile.get(node, {})
+            influence = node_profile.get("# influence ability", "unknown")
+            activity = node_profile.get("# active level", "unknown")
+            prompt += f"User {node}: influence {influence}, activity {activity}. "
+        prompt += "Comments published by each user: "
+        for node in path:
+            content = extract_key_sentence(user_content.get(node, ""), name_id_dict)
+            prompt += f"{node}: \"{content}\". "
 
-        dic={}
-        dic['input']=input
-        dic_list.append(dic)
-    return dic_list
+        prompt_records.append(
+            {
+                "path": path,
+                "order": order,
+                "input": prompt.strip(),
+                "output": None,
+            }
+        )
+    return prompt_records
 
 
-def construct_prompt_dataset(DAG, data, profile):
-    output=[]
-    name_id_dict = convert_name_to_useid(profile)
-    for i, da in enumerate(data):
-        dic={}
-        users, time, user_content_dic = cascade_content(da)
-        temp_user, paths = cascade_path(DAG, users, da)
-        if len(paths)==0:
-            if len(temp_user)>200:
-                paths=split_path(temp_user[:200])
-            else:
-                paths=split_path(temp_user)
-        dic_list = construct_prompt(users,name_id_dict, user_content_dic, paths, profile)
-        dic["cascade"]=users
-        dic["timestamp"]=time
-        dic["prompt"]=dic_list
-        if len(dic_list)==0:
-            print(users) 
-        output.append(dic)
-        print(f'{i} cascade')
+def construct_prompt_dataset(
+    graph,
+    data,
+    profile,
+    max_cascade_len: int,
+    dense_graph_cutoff: int,
+    length_threshold: int,
+    path_strategy: str,
+):
+    output = []
+    name_id_dict = profile_name_to_id(profile)
+
+    for index, cascade_record in enumerate(data):
+        users, timestamps, user_content = cascade_content(cascade_record, max_cascade_len)
+        cascade_user_ids = [str(user) for user in users]
+        cascade_graph = graph.subgraph(cascade_user_ids).copy()
+        paths = bfs_single_source_paths(
+            cascade_graph,
+            str(cascade_record["original user"]),
+            dense_graph_cutoff=dense_graph_cutoff,
+            length_threshold=length_threshold,
+            path_strategy=path_strategy,
+        )
+        if not paths:
+            paths = split_path(cascade_user_ids[:max_cascade_len])
+
+        prompt_records = construct_prompt_records(users, name_id_dict, user_content, paths, profile)
+        output.append(
+            {
+                "cascade": users,
+                "timestamp": timestamps,
+                "prompt": prompt_records,
+            }
+        )
+        print(f"constructed prompts for cascade {index}")
     return output
-
-def data_to_json(out_data, file_path):
-    with open(file_path, 'w', encoding='utf-8') as file:
-        json.dump(out_data, file, ensure_ascii=False, indent=4)
-
-
-
 
 
 def main():
-    """Main function to construct prompts for the dataset."""
-    # Load the graph
-    graph_file='dataset/Weibo/graph.txt'  # or "data/news_final/graph.txt"
+    args = parse_args()
+    paths = dataset_paths(args.base_dir, args.dataset)
+    output_path = Path(args.output) if args.output else paths["output"]
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    path_strategy = args.path_strategy
+    if path_strategy == "auto" and args.dataset == "Weibo":
+        # Weibo cascades can trigger a combinatorial blow-up with all_simple_paths.
+        path_strategy = "shortest"
 
-    cooccurance_edges_file='dataset/Weibo/cooccurance_edges.txt'  # or "data/news_final/cooccurance_edges.txt"
-    DAG = create_DAG(graph_file,cooccurance_edges_file)
+    graph = create_graph(paths["graph"], paths["cooccurrence"])
+    data = load_json(paths["filtered_tweets"])
+    profile = load_json(paths["profiles"])
+    prompt_data = construct_prompt_dataset(
+        graph,
+        data,
+        profile,
+        max_cascade_len=args.max_cascade_len,
+        dense_graph_cutoff=args.dense_graph_cutoff,
+        length_threshold=args.path_length_threshold,
+        path_strategy=path_strategy,
+    )
 
-    print("the graph has already been constructed...")
-    nodes = list(DAG.nodes)
-    print(len(nodes))
-    if len(nodes) < 2:
-        raise ValueError("The graph must contain at least two nodes.")
-
-    # Construct prompts
-    file_path = 'dataset/Weibo/filtered_tweets.json'  # or "data/news_final/filtered_tweets.json"
-
-    with open(file_path, 'r', encoding='utf-8') as file:
-        data = json.load(file)
-
-
-    profile_file='dataset/Weibo/augmented_user_profile.json'  # or "news_final/augmented_user_profile.json"
-
-    with open(profile_file, 'r', encoding='utf-8') as file:
-        profile = json.load(file)
-
-    out_data = construct_prompt_dataset(DAG, data, profile)
-
-    out_json_file = 'dataset/Weibo/prompt/our_path_w_all.json'  # or "news_final/prompt/our_path_w_all.json"
-    data_to_json(out_data, out_json_file)
+    with output_path.open("w", encoding="utf-8") as handle:
+        json.dump(prompt_data, handle, ensure_ascii=False, indent=2)
+    print(f"saved prompts to {output_path}")
 
 
 if __name__ == "__main__":
     main()
-
-
-

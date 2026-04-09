@@ -1,692 +1,543 @@
-# Make Information Diffusion Explainable: MILD Repository Guide
+# MILD Repository Guide
 
-This repository contains a cleaned implementation of **MILD** from the paper **"Make Information Diffusion Explainable: LLM-based Causal Framework for Diffusion Prediction"**.
+This repository implements **MILD**, a diffusion prediction framework for social cascades.
 
-The paper proposes a two-stage idea:
+The project has two connected goals:
 
-1. Use an LLM to infer **who influences whom** inside each cascade.
-2. Inject the inferred influence graph into a downstream diffusion predictor to improve next-user prediction.
+1. **Infer an explainable diffusion influence graph** for each cascade.
+2. **Use that graph to improve next-user diffusion prediction**.
 
-This README focuses on two things:
+In simple terms, the code tries to answer:
 
-- what the **paper** says MILD does,
-- what this **repository actually implements**.
+- who likely influenced whom inside a repost/reply cascade,
+- and whether that inferred structure helps predict future participants better than using only the raw social graph.
 
-The two are closely related, but they are not identical in every detail.
+## What the Project Does
 
-![framework](./figs/framework.svg)
+The implementation works in two stages.
 
-## 1. Repository Summary
+### Stage 1: Build a diffusion influence graph
 
-At a high level, the repository implements:
+For each cascade, the repository:
 
-- an **LLM-driven influence graph derivation pipeline** in `Influence_graph_infer/`,
-- a **graph + cascade neural predictor** built with PyTorch and PyTorch Geometric,
-- a **pretraining stage** without LLM influence bias,
-- a **fine-tuning / evaluation stage** that uses precomputed influence edges stored in `cascade_biasatt.json`.
+- reads the social graph,
+- reads participant order and timestamps,
+- reads user profile information,
+- reads user comments/content,
+- constructs candidate diffusion paths,
+- builds prompts for an LLM,
+- asks the LLM to infer directed influence pairs,
+- merges those pairs into a cascade-level influence graph.
 
-The central implementation idea is:
+That graph is stored as `bias_att` edges inside `cascade_biasatt.json`.
 
-- each cascade is a sequence of users,
-- the repository builds a binary influence matrix `bias_att` from LLM-inferred directed user pairs,
-- that matrix is used as an **attention bias** inside the Transformer-style cascade encoder.
+### Stage 2: Use the influence graph for prediction
 
-## 2. Paper Idea in Plain Language
+The downstream model:
 
-The paper argues that existing diffusion prediction models usually learn from:
+- embeds users,
+- encodes the social network with a GAT layer,
+- encodes cascade sequences with a Transformer-style block,
+- injects the inferred influence graph as an additive attention bias,
+- predicts the next user at every step of the cascade.
 
-- the social network structure,
-- the temporal order of cascade participants.
+So the full idea is:
 
-But they often do **not explicitly model the real diffusion influence path** inside a cascade. In other words, they do not answer:
+- infer an explainable graph offline,
+- use it online as structural guidance for diffusion prediction.
 
-> Which earlier participant actually influenced this later participant?
+## Repository Structure
 
-To address that, the paper introduces **MILD**:
+### Core training and inference
 
-- build candidate diffusion paths from the social graph,
-- collect four factors for each path:
-  - potential diffusion paths,
-  - temporal order,
-  - user influence/activity levels,
-  - comment content,
-- ask an LLM to infer directed influence pairs,
-- merge those pairs into a **diffusion influence graph** `G_I`,
-- use `G_I` as an explicit structured signal for prediction.
+- `pretrain.py`
+  - pretrains the graph + cascade model on plain cascade sequences
+- `main.py`
+  - fine-tunes and evaluates the model using `bias_att`
+- `model.py`
+  - top-level `MILD` model
+- `module.py`
+  - graph encoder and cascade encoder
+- `TrmBlock.py`
+  - custom Transformer block with additive influence bias
+- `dataLoader.py`
+  - data loading, temporal splitting, masks, attention-bias matrix construction
 
-In the paper's causal framing:
+### Influence graph construction
 
-- `C` = observed cascade,
-- `Z` = inferred diffusion influence graph,
-- `Y` = downstream prediction target.
+- `Influence_graph_infer/construct_prompt.py`
+  - builds prompts from graph, user profiles, timestamps, and comments
+- `Influence_graph_infer/evaluate_prompt.py`
+  - sends prompts to the LLM and stores raw outputs
+- `Influence_graph_infer/rawlist2attention.py`
+  - converts raw prompt outputs into final `bias_att` edges
 
-So the pipeline is:
+### Evaluation
 
-- `C -> Z`: derive explainable influence structure,
-- `Z -> Y`: use that structure to improve prediction.
+- `evaluate_structure.py`
+  - evaluates the inferred influence graph structure
+- `evaluate_robustness.py`
+  - evaluates robustness from real/fake path influence scores
 
-## 3. Repository Layout
+### Runner and config
 
-### Core training / inference files
+- `runner.py`
+  - unified command runner for the pipeline
+- `utils/config.py`
+  - CLI arguments, dataset paths, device setup, deterministic seed setup
+- `utils/Metric.py`
+  - `Hit@K` and `MAP@K`
+- `utils/Optim.py`
+  - AdamW + cosine warmup scheduler
 
-- `main.py`: fine-tuning and evaluation using `cascade_biasatt.json`
-- `pretrain.py`: pretraining using `cascade_train.json`
-- `model.py`: top-level `MILD` model
-- `module.py`: graph encoder and cascade encoder
-- `TrmBlock.py`: custom Transformer block and positional embedding
-- `dataLoader.py`: dataset loading, attention-bias matrix construction, sequence masks
-
-### Utility files
-
-- `utils/config.py`: arguments, dataset paths, device setup
-- `utils/Metric.py`: `Hit@K` and `MAP@K`
-- `utils/Optim.py`: AdamW + cosine schedule with warmup
-
-### Influence graph derivation
-
-- `Influence_graph_infer/construct_prompt.py`: build prompts from graph, user profiles, and cascades
-- `Influence_graph_infer/evaluate_prompt.py`: query GPT-4o and collect influence pairs
-- `Influence_graph_infer/rawlist2attention.py`: attempt to clean and merge raw outputs
-
-### Data and artifacts
+### Data and checkpoints
 
 - `dataset/News/`
 - `dataset/Weibo/`
 - `checkpoint/`
-- `Make Information Diffusion Explainable.pdf`
 
-## 4. End-to-End Implementation Flow
+## Data Files
 
-The repository's practical workflow is:
+Each dataset directory contains the files needed by the implementation.
 
-### Stage A. Prepare an influence graph per cascade
-
-The influence derivation pipeline uses:
+### Input data
 
 - `graph.txt`
+  - directed social graph edges
 - `cooccurance_edges.txt`
+  - extra co-occurrence edges used during prompt/path construction
 - `filtered_tweets.json`
+  - original cascade content, timestamps, and user text
 - `augmented_user_profile.json`
+  - user profiles plus derived influence/activity levels
+- `gt.json`
+  - ground-truth influence edges for structure evaluation
+- `cascade_train.json`
+  - plain cascade sequences for pretraining
 
-and produces prompt-oriented or influence-oriented outputs such as:
+### Generated / model-ready data
 
 - `prompt/our_path_w_all.json`
+  - prompt file built from the raw cascade data
+- `prompt/prompt_with_outputs.json`
+  - prompt file after LLM outputs have been added
 - `cascade_biasatt.json`
+  - final model-ready cascade file containing:
+    - `cascade`
+    - `timestamp`
+    - `prompt`
+    - `bias_att`
+    - `gt`
 
-### Stage B. Pretrain the predictor
+## Installation
 
-`pretrain.py` trains on `cascade_train.json`, which contains cascade sequences but no `bias_att`.
+Use **Python 3.10+**.
 
-This stage learns a baseline graph + sequence model before influence bias is introduced.
+### Model-only dependencies
 
-### Stage C. Fine-tune / evaluate with LLM-derived influence
+Install these if you only want to run pretraining, fine-tuning, and evaluation:
 
-`main.py` loads:
+```bash
+pip install -r requirements.txt
+```
 
-- the pretrained checkpoint from `checkpoint/{dataset}.bin`,
-- the social graph from `graph.txt`,
-- the cascade data from `cascade_biasatt.json`.
+`requirements.txt` contains:
 
-Then it converts each cascade's `bias_att` edges into an attention matrix and injects that matrix into the cascade encoder.
+- `numpy==1.26.4`
+- `networkx==3.4.2`
+- `scikit-learn==1.6.1`
+- `torch==2.4.0`
+- `torch-geometric==2.6.1`
 
-## 5. Paper-to-Code Mapping
+### Full pipeline dependencies
 
-This section maps the major paper concepts to the actual implementation.
+Install these if you also want to run prompt construction and LLM inference:
 
-### 5.1 Social graph encoder
+```bash
+pip install -r requirements-llm.txt
+```
 
-Paper idea:
-
-- learn user representations from the social network before modeling cascade dynamics.
-
-Implementation:
-
-- `model.py` creates an embedding table `self.Embed`
-- `module.py` defines `GraphEncoder`
-- `GraphEncoder` uses a single `GATConv` layer followed by batch normalization
-
-Interpretation:
-
-- every user ID gets a learned embedding,
-- the social graph propagates information across connected users,
-- those graph-refined embeddings are later used inside the cascade sequence model.
-
-### 5.2 Cascade encoder
-
-Paper idea:
-
-- use a self-attention style module to model participant order and key dependencies within the cascade.
-
-Implementation:
-
-- `module.py` defines `CascadeEncoder`
-- `TrmBlock.py` defines `TrmEncoder`
-- positional embeddings are added through `PositionEmbedding`
-
-Interpretation:
-
-- the cascade is treated as an ordered sequence of user IDs,
-- each user ID is replaced with its graph-refined embedding,
-- a Transformer-style attention block models which earlier positions matter for predicting later users.
-
-### 5.3 Influence graph injection
-
-Paper idea:
-
-- inject the diffusion influence graph adjacency matrix `A_I` into attention so that likely influencers receive higher attention.
-
-Implementation:
-
-- `dataLoader.py` builds an attention matrix from `bias_att`
-- if the LLM predicts `[src, tgt]`, the code sets `attn_matrix[target_position, src_position] = 1`
-- `TrmBlock.py` uses this matrix as `attn_bias`
-
-Interpretation:
-
-- the attention bias is aligned to the cascade positions, not to global user IDs,
-- the matrix says which **earlier participant positions** may influence which **later participant positions**,
-- the cascade encoder then mixes this structural prior with learned attention.
-
-### 5.4 Prediction objective
-
-Paper idea:
-
-- predict future cascade participants.
-
-Implementation:
-
-- `model.py` applies a linear layer from hidden state to all users
-- `dataLoader.py` shifts the cascade:
-  - input sequence = cascade without last user,
-  - label sequence = cascade without first user
-- `dataLoader.py` also builds a mask to prevent predicting:
-  - padding token `0`,
-  - previously seen users in the same prefix
-
-Interpretation:
-
-- the task is **next-user prediction at every timestep**,
-- the model learns from all prefixes in a cascade, not only from the final prefix.
-
-## 6. What Each Main File Actually Does
-
-### `model.py`
-
-Defines the top-level `MILD` model:
-
-- embedding lookup for users,
-- graph encoder over all users,
-- cascade encoder over participants in a cascade,
-- linear projection to user vocabulary for prediction.
-
-Important behavior:
-
-- if `preEmbedding=False`, the model uses the trainable embedding table directly.
-- if `preEmbedding=True`, the code tries to call `self.project(user_embedding)`, but `self.project` is not defined in the class. So the pre-embedding branch is currently incomplete.
-
-### `module.py`
-
-Contains two modules:
-
-- `GraphEncoder`
-- `CascadeEncoder`
-
-`GraphEncoder` is simple:
-
-- one `GATConv`
-- one batch norm
-
-`CascadeEncoder`:
-
-- adds position embeddings,
-- optionally uses `attn_bias`,
-- calls the custom `TrmEncoder`.
-
-### `TrmBlock.py`
-
-Implements the custom attention block.
-
-Main details:
-
-- creates `Q`, `K`, and `V` with learned projection matrices,
-- uses a causal upper-triangular mask so future users cannot influence earlier positions,
-- optionally masks random attention entries when `attn_mask_rate > 0`,
-- mixes learned attention with `attn_bias`.
-
-Important detail:
-
-- the paper presents an additive formula of the form `softmax(QK/sqrt(d') + M + alpha A_I)`.
-- the code actually computes `softmax(QK) + softmax(attn_bias)` after masking.
-
-So the implementation follows the same intuition, but not the exact same formula.
-
-### `dataLoader.py`
-
-This file is crucial for understanding the actual behavior.
-
-It provides:
-
-- dataset loading,
-- pretraining and fine-tuning dataloaders,
-- sequence padding,
-- mask creation,
-- social graph loading,
-- construction of the influence bias matrix.
-
-Most important functions:
-
-- `CascadeData.__getitem__`:
-  - loads one cascade,
-  - truncates to `max_len + 1`,
-  - builds its `bias` matrix.
-- `process_batch`:
-  - splits into model input and label,
-  - creates pad mask,
-  - creates "previously seen user" mask.
-- `get_attn_matrix`:
-  - converts `bias_att` edge list into a dense `max_len x max_len` matrix.
-
-### `pretrain.py`
-
-This stage uses:
-
-- training data from `cascade_train.json`
-- validation/testing data from `cascade_biasatt.json`
-
-This means:
-
-- the training half of pretraining does **not** have LLM-derived influence edges,
-- but the validation set can still include them because `cascade_biasatt.json` contains `bias_att`.
-
-The stage saves a checkpoint to `checkpoint/{dataset}.bin`.
-
-### `main.py`
-
-This stage:
-
-- loads the checkpoint if it exists,
-- loads `cascade_biasatt.json`,
-- randomly splits it into train and test subsets,
-- fine-tunes the model,
-- reports `Hit@K` and `MAP@K`.
-
-This is the repository's main runnable stage for testing the LLM-enhanced model.
-
-## 7. Data Files and Their Meaning
-
-### `graph.txt`
-
-- directed user-user relations
-- loaded into a PyTorch Geometric `Data` object
-- used by the graph encoder
-
-### `cooccurance_edges.txt`
-
-- additional topical/content edges
-- used only by the influence-graph prompt construction scripts
-
-### `filtered_tweets.json`
-
-Contains raw cascade content:
-
-- original user,
-- post time,
-- post content,
-- cascade participants,
-- participant timestamps,
-- participant text content.
-
-This file is used when constructing prompts for the LLM.
-
-### `augmented_user_profile.json`
-
-Contains user profile fields plus derived buckets:
-
-- `# influence ability`
-- `# active level`
-
-These two derived fields correspond directly to one of the paper's four key factors.
-
-### `prompt/our_path_w_all.json`
-
-Contains prompt-ready data per cascade:
-
-- full cascade participant list,
-- timestamp sequence,
-- a list of prompts built from candidate paths.
-
-Each prompt combines:
-
-- timeline order,
-- candidate path,
-- user influence/activity descriptors,
-- key comment text.
-
-### `gt.json`
-
-Ground-truth diffusion edges for evaluation.
-
-These are extracted from reply-style interaction traces and are used to evaluate how well the inferred influence graph matches observable propagation pathways.
-
-### `cascade_train.json`
-
-Plain cascade data for pretraining:
-
-- `cascade`
-- `timestamp`
-
-No influence graph is required here.
-
-### `cascade_biasatt.json`
-
-This is the most important ready-to-use file for the released implementation.
-
-It typically contains:
-
-- `cascade`
-- `timestamp`
-- `prompt`
-- `bias_att`
-- `gt`
-
-Meaning:
-
-- `prompt` stores the prompt input and often the model output for path-level influence inference,
-- `bias_att` is the merged cascade-level influence edge list used by the predictor,
-- `gt` is the ground-truth edge list for diffusion structure evaluation.
-
-## 8. How Influence Prompts Are Built
-
-The paper says MILD integrates four key factors:
-
-1. potential diffusion paths,
-2. temporal order,
-3. user profiles,
-4. comments.
-
-That is exactly what `Influence_graph_infer/construct_prompt.py` is trying to do.
-
-### Candidate path construction
-
-The script:
-
-- builds a directed graph from `graph.txt` and `cooccurance_edges.txt`,
-- extracts the subgraph containing users in the cascade,
-- uses BFS to obtain short paths from the source,
-- optionally expands with all simple paths or all shortest paths for longer cases.
-
-This is the repository's approximation of the paper's diffusion path search procedure.
-
-### User profile integration
-
-The prompt includes, per user:
-
-- influence level,
-- activity level.
-
-These are inserted directly into the prompt string.
-
-### Comment integration
-
-The script performs TextRank-based key sentence extraction:
-
-- long repost text is shortened,
-- `@username` style mentions are mapped back to user IDs when possible,
-- the result is embedded into the prompt as a compressed comment summary.
-
-### Prompt format
-
-The released repository uses a Chinese prompt template very similar to the paper appendix.
-
-It tells the LLM:
-
-- infer all possible influence pairs,
-- obey chronological order,
-- only return user ID pairs,
-- use list format like `[[u1, u2], ...]`.
-
-## 9. How LLM Outputs Become Model Inputs
-
-`Influence_graph_infer/evaluate_prompt.py` queries GPT-4o for each path-level prompt.
-
-For each cascade:
-
-- many path-level prompts are evaluated,
-- each path returns a list of directed edges,
-- the script merges unique edges across prompts,
-- the merged list is stored as `bias_att`.
-
-Later, `dataLoader.py` transforms `bias_att` into a dense matrix aligned with cascade positions.
-
-That matrix is what the model actually consumes.
-
-So there are three levels of representation:
-
-1. path-level prompt text,
-2. path-level predicted edge lists,
-3. merged cascade-level attention bias matrix.
-
-## 10. Training Objective and Metrics
-
-### Objective
-
-The model uses cross-entropy over the full user set:
-
-- each timestep predicts the next participant,
-- padding positions are ignored,
-- already seen users are masked out with `-inf`.
-
-This means the model is doing autoregressive next-user prediction across the observed cascade.
-
-### Metrics
-
-`utils/Metric.py` computes:
-
-- `Hit@10`, `Hit@50`, `Hit@100`
-- `MAP@10`, `MAP@50`, `MAP@100`
-
-The implementation treats each valid timestep as a prediction example and averages scores over all valid next-user targets.
-
-## 11. What Is Different Between the Paper and the Implementation
-
-This is the most important section if your goal is to understand the repository deeply.
-
-### 11.1 Exact attention formula is simplified
-
-Paper:
-
-- presents an additive attention-logit formulation with a temperature factor `alpha`.
-
-Implementation:
-
-- does **not** expose `alpha`,
-- does **not** add the raw adjacency matrix directly to the attention logits in the exact paper form,
-- instead combines `softmax(QK)` and `softmax(attn_bias)`.
-
-Meaning:
-
-- same intuition,
-- different exact math.
-
-### 11.2 The released `main.py` split differs from the paper's reported split
-
-Paper:
-
-- describes dataset splitting by time, typically `8:1:1`.
-
-Implementation:
-
-- `main.py` uses `random_split(dataset, [0.5, 0.5])` on `cascade_biasatt.json`.
-
-Meaning:
-
-- the executable fine-tuning flow in the repo is not the same as the paper's final reported experimental protocol.
-
-### 11.3 The released implementation depends on precomputed LLM outputs
-
-Paper:
-
-- describes the full `C -> Z -> Y` pipeline.
-
-Implementation:
-
-- the main runnable downstream model expects `cascade_biasatt.json` to already exist,
-- so the LLM reasoning is effectively treated as a preprocessing stage.
-
-Meaning:
-
-- the released repo is best understood as:
-  - prompt generation,
-  - optional LLM querying,
-  - then a standard neural training stage over precomputed influence edges.
-
-### 11.4 Some influence scripts are stale or hardcoded
-
-There are a few mismatches inside `Influence_graph_infer/`:
-
-- `construct_prompt.py` uses `'/t'` instead of `'\t'` when splitting edge files.
-- `construct_prompt.py` is hardcoded to `dataset/Weibo/...` in `main()`.
-- `rawlist2attention.py` expects a `response` field, while `evaluate_prompt.py` stores prompt results under `prompt -> [{input, output}]`.
-
-Meaning:
-
-- the influence derivation scripts communicate the intended pipeline clearly,
-- but they are not fully polished as a turn-key, one-command reproduction pipeline.
-
-### 11.5 Some optional branches are incomplete
-
-Examples:
-
-- `model.py` references `self.project` when `preEmbedding=True`, but `self.project` is undefined.
-- `CascadeEncoder.forward(..., return_attention=True)` expects a return path from `TrmEncoder` that is not actually implemented.
-
-Meaning:
-
-- the default path works,
-- some optional analysis/debug branches are unfinished.
-
-### 11.6 GPU assumptions are stronger than the paper text suggests
-
-Several files call `.cuda()` directly instead of consistently respecting `args.device`.
-
-Meaning:
-
-- the current repo is effectively GPU-first,
-- CPU-only execution would require code cleanup.
-
-## 12. Known Practical Limitations of the Released Code
-
-If you want to run or extend the repo, keep these in mind:
-
-- the main training path is GPU-oriented,
-- exact paper reproduction is not guaranteed by the current scripts,
-- the influence derivation stage requires API access and script cleanup,
-- some hardcoded dataset references must be generalized before reuse,
-- some defaults in the original README were inaccurate:
-  - `dim` is `256` in code, not `64`,
-  - there is no configurable `gnn_layers` argument in the released implementation.
-
-## 13. What the Released Artifacts Suggest
-
-From the shipped files:
-
-- the repository already includes **precomputed prompts and influence edges**,
-- so the most reliable downstream experiment is to use the provided `cascade_biasatt.json`,
-- the main novelty stored in the artifacts is not only the model, but also the **LLM-derived structural supervision**.
-
-In other words, the repository operationalizes the paper as:
-
-- infer explainable diffusion edges offline,
-- use them as an inductive bias for prediction.
-
-## 14. Running the Repository
-
-### Requirements
-
-- Python 3.10+
-- PyTorch 2.4.0
-- PyTorch Geometric 2.6.1
-- NumPy 1.26.4
-- networkx 3.4.2
-- scikit-learn 1.6.1
-
-Additional packages are needed for the influence scripts:
+This includes the model dependencies plus:
 
 - `openai`
+- `pandas`
+- `matplotlib`
 - `textrank4zh`
 
-### Main commands
+## Prompt Construction Compatibility Note
 
-Pretrain:
+`textrank4zh` still uses the older `networkx.from_numpy_matrix` API, which was removed in `networkx` 3.x.
+
+This repository now includes a compatibility shim in
+`Influence_graph_infer/construct_prompt.py`, so prompt construction works with newer `networkx` versions too.
+
+## How to Run the Project
+
+There are two ways to run the repository:
+
+1. run individual scripts directly,
+2. use `runner.py`.
+
+---
+
+## Option 1: Run Individual Files
+
+### A. Construct prompts
+
+This step reads graph data, cascade content, and profiles, then creates prompt files.
+
+```bash
+python Influence_graph_infer/construct_prompt.py --dataset News
+```
+
+For Weibo:
+
+```bash
+python Influence_graph_infer/construct_prompt.py --dataset Weibo
+```
+
+Output:
+
+- `dataset/<DATASET>/prompt/our_path_w_all.json`
+
+### B. Run LLM inference
+
+Set your API key first.
+
+PowerShell:
+
+```powershell
+$env:OPENAI_API_KEY="your_key_here"
+```
+
+Then run:
+
+```bash
+python Influence_graph_infer/evaluate_prompt.py --dataset News
+```
+
+Output:
+
+- `dataset/<DATASET>/prompt/prompt_with_outputs.json`
+
+### C. Build `bias_att` edges
+
+Convert raw LLM outputs into the final cascade file used by training.
+
+```bash
+python Influence_graph_infer/rawlist2attention.py --dataset News
+```
+
+Output:
+
+- `dataset/<DATASET>/cascade_biasatt.json`
+
+### D. Pretrain the model
+
+This trains the base graph + cascade predictor before fine-tuning with influence bias.
 
 ```bash
 python pretrain.py --dataset News
 ```
 
-Fine-tune / evaluate:
+Output:
+
+- pretrained checkpoint in `checkpoint/News.bin`
+
+### E. Fine-tune and evaluate the full model
+
+This loads `cascade_biasatt.json`, injects the influence graph into attention, and evaluates prediction quality.
 
 ```bash
 python main.py --dataset News
 ```
 
-Switch dataset:
+Output:
+
+- fine-tuned checkpoint in `checkpoint/News_finetuned.bin`
+- optional metrics JSON if `--save_results` is used
+
+### F. Evaluate the influence graph structure
+
+This measures how well the inferred graph matches structural targets.
 
 ```bash
-python pretrain.py --dataset Weibo
-python main.py --dataset Weibo
+python evaluate_structure.py --dataset News
 ```
 
-### Output you should expect
+Output:
 
-The training scripts print:
+- `dataset/<DATASET>/structure_metrics.json`
 
-- initial evaluation after checkpoint loading,
-- per-epoch test results,
-- final reported `hit@k` and `map@k`.
+### G. Evaluate robustness
 
-They do **not** currently save a fine-tuned checkpoint in `main.py`; only `pretrain.py` saves the pretrained checkpoint.
+If you have a JSON file containing real/fake path influence scores:
 
-## 15. Recommended Reading Order for the Code
+```bash
+python evaluate_robustness.py --input path_to_real_fake_scores.json
+```
 
-If you want to understand the repository efficiently, read in this order:
+---
 
-1. `Make Information Diffusion Explainable.pdf`
-2. `dataLoader.py`
-3. `model.py`
-4. `module.py`
-5. `TrmBlock.py`
-6. `pretrain.py`
-7. `main.py`
-8. `Influence_graph_infer/construct_prompt.py`
-9. `Influence_graph_infer/evaluate_prompt.py`
+## Option 2: Use the Unified Runner
 
-This order mirrors the actual dependency chain:
+### Construct prompts
 
-- data,
-- model,
-- training,
-- explainable influence derivation.
+```bash
+python runner.py construct-prompts --dataset News
+```
 
-## 16. Final Takeaway
+### Run LLM inference
 
-The paper's main scientific claim is:
+```bash
+python runner.py run-llm --dataset News
+```
 
-- **explicitly inferred diffusion influence structure is more trustworthy and more useful than relying only on the raw social graph.**
+### Build bias attention
 
-The repository implements that claim in a practical way:
+```bash
+python runner.py build-bias-att --dataset News
+```
 
-- infer directed influence pairs with an LLM,
-- convert them into a cascade-local attention bias,
-- use that bias to guide a graph-enhanced sequence predictor.
+### Pretrain
 
-The implementation is faithful to the paper at the conceptual level, but the released code is a **clean research implementation**, not a perfectly polished artifact-level reproduction. The biggest differences are in:
+```bash
+python runner.py pretrain --dataset News
+```
 
-- the exact attention equation,
-- the fine-tuning data split,
-- the state of the influence derivation scripts,
-- GPU assumptions and a few incomplete optional branches.
+### Train / fine-tune
 
-If you extend this repository, the safest assumption is:
+```bash
+python runner.py train --dataset News
+```
 
-- the **core idea is implemented correctly**,
-- but the **engineering around full reproduction still needs cleanup**.
+### Evaluate structure
+
+```bash
+python runner.py evaluate-structure --dataset News
+```
+
+### Full end-to-end pipeline
+
+```bash
+python runner.py full-pipeline --dataset News
+```
+
+## Typical End-to-End Workflow
+
+If you want to run the complete implementation from raw data to final model outputs, use this order:
+
+1. install dependencies
+2. construct prompts
+3. run LLM inference
+4. build `cascade_biasatt.json`
+5. pretrain
+6. fine-tune
+7. evaluate structure
+
+Example:
+
+```bash
+python Influence_graph_infer/construct_prompt.py --dataset News
+python Influence_graph_infer/evaluate_prompt.py --dataset News
+python Influence_graph_infer/rawlist2attention.py --dataset News
+python pretrain.py --dataset News --save_results
+python main.py --dataset News --save_results
+python evaluate_structure.py --dataset News
+```
+
+## Important CLI Arguments
+
+These are the most useful runtime options exposed by the implementation.
+
+### General
+
+- `--dataset`
+  - `News` or `Weibo`
+- `--device`
+  - for example: `cpu`, `cuda`, `cuda:0`
+- `--seed`
+  - random seed for reproducibility
+
+### Model
+
+- `--dim`
+  - user embedding dimension
+- `--n_heads`
+  - number of attention heads
+- `--alpha`
+  - strength of the influence bias in attention logits
+- `--biasAttn`
+  - whether to use `bias_att`
+
+### Training
+
+- `--max_epochs`
+- `--batch_size`
+- `--val_batch_size`
+- `--test_batch_size`
+- `--learning_rate`
+- `--early_stop_patience`
+- `--split_ratio`
+  - temporal split ratio for train/val/test
+
+### Saving results
+
+- `--save_results`
+  - writes metrics JSON outputs
+
+## What the Main Outputs Mean
+
+### Training outputs
+
+`pretrain.py` and `main.py` print:
+
+- per-epoch loss,
+- validation metrics,
+- final test metrics.
+
+Prediction metrics are:
+
+- `Hit@10`, `Hit@50`, `Hit@100`
+- `MAP@10`, `MAP@50`, `MAP@100`
+
+### Structure outputs
+
+`evaluate_structure.py` writes:
+
+- `diffusion_pathway_accuracy`
+- `key_interaction_accuracy`
+- `graph_distance`
+- `num_records`
+
+These are meant to describe the quality of the inferred influence graph itself.
+
+## Notes for Running
+
+- The project is designed primarily for GPU use, especially for training.
+- CPU execution is supported at code level now, but large runs will be slow.
+- `torch-geometric` must be installed to run model training or graph loading.
+- The LLM stage requires valid API access.
+- If you already have `cascade_biasatt.json`, you can skip the prompt construction and LLM steps and directly run:
+
+```bash
+python pretrain.py --dataset News
+python main.py --dataset News
+```
+
+## Recommended Starting Point
+
+If your goal is just to verify the implementation quickly:
+
+1. install dependencies,
+2. confirm `dataset/<DATASET>/cascade_biasatt.json` exists,
+3. run:
+
+```bash
+python pretrain.py --dataset News
+python main.py --dataset News
+python evaluate_structure.py --dataset News
+```
+
+If your goal is to execute the full explainable pipeline:
+
+```bash
+python runner.py full-pipeline --dataset News
+```
+
+## First Successful Run Checklist
+
+Use this checklist to confirm the repository is ready before starting longer experiments.
+
+### Environment
+
+- Python 3.10+ is active
+- the correct virtual environment is activated
+- `pip install -r requirements.txt` completed successfully
+- if running the LLM pipeline, `pip install -r requirements-llm.txt` completed successfully
+- `torch` imports correctly
+- `torch_geometric` imports correctly
+
+Quick check:
+
+```bash
+python -c "import torch; import torch_geometric; print(torch.__version__)"
+```
+
+### Data
+
+- `dataset/News/graph.txt` exists
+- `dataset/News/cascade_train.json` exists
+- `dataset/News/cascade_biasatt.json` exists if you want to skip the LLM stage
+- if running the full pipeline:
+  - `filtered_tweets.json` exists
+  - `augmented_user_profile.json` exists
+  - `gt.json` exists
+
+### LLM setup
+
+- `OPENAI_API_KEY` is set if running `evaluate_prompt.py`
+- API access is available from the machine
+
+Quick PowerShell check:
+
+```powershell
+echo $env:OPENAI_API_KEY
+```
+
+### Model run check
+
+Run the pretraining script:
+
+```bash
+python pretrain.py --dataset News
+```
+
+A successful run should:
+
+- start training without import errors
+- print epoch progress and loss
+- write a checkpoint to `checkpoint/News.bin`
+
+Then run the main training/evaluation script:
+
+```bash
+python main.py --dataset News
+```
+
+A successful run should:
+
+- load the checkpoint
+- print initial metrics
+- run training/validation epochs
+- write `checkpoint/News_finetuned.bin`
+
+### Structure evaluation check
+
+Run:
+
+```bash
+python evaluate_structure.py --dataset News
+```
+
+A successful run should:
+
+- print a JSON summary
+- write `dataset/News/structure_metrics.json`
+
+### Full pipeline check
+
+If you want one final end-to-end confirmation:
+
+```bash
+python runner.py full-pipeline --dataset News
+```
+
+That run is successful if:
+
+- prompts are created
+- LLM outputs are written
+- `cascade_biasatt.json` is generated
+- pretraining finishes
+- fine-tuning finishes
+- structure metrics are saved

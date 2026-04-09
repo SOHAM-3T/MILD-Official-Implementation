@@ -1,46 +1,58 @@
 import argparse
-import torch
+import json
 import logging
 import random
+from pathlib import Path
+from typing import Dict
+
 import numpy as np
-from typing import List, Optional
+import torch
+
+
+DATASET_SIZES: Dict[str, int] = {
+    "Weibo": 31061,
+    "News": 10255,
+}
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="The clean implementation.")
+    parser = argparse.ArgumentParser(description="MILD implementation")
 
     # Basic settings
     parser.add_argument("--seed", type=int, default=21, help="Random seed")
-    parser.add_argument('--dropout', type=float, default=0.3, help="Dropout ratio")
-    
+    parser.add_argument("--dropout", type=float, default=0.3, help="Dropout ratio")
+    parser.add_argument("--dataset", type=str, default="News", choices=sorted(DATASET_SIZES), help="Dataset to use")
+    parser.add_argument("--device", type=str, default=None, help="Device override, e.g. cpu, cuda, cuda:0")
+
     # Model architecture
-    parser.add_argument('--dim', type=int, default=256, help="Dimension of embeddings")
-    parser.add_argument('--n_heads', type=int, default=6, help="Number of attention heads")
+    parser.add_argument("--dim", type=int, default=256, help="Dimension of embeddings")
+    parser.add_argument("--n_heads", type=int, default=6, help="Number of attention heads")
+    parser.add_argument("--alpha", type=float, default=1.0, help="Influence-bias strength in attention logits")
+    parser.add_argument("--preEmbedding", action="store_true", help="Use externally supplied user embeddings")
+    parser.add_argument("--biasAttn", type=lambda x: str(x).lower() != "false", default=True, help="Use influence bias in attention")
 
     # Training settings
-    parser.add_argument('--max_epochs', type=int, default=50, help="Number of training epochs")
-    parser.add_argument('--learning_rate', type=float, default=1e-3, help="Initial learning rate")
-    parser.add_argument('--n_warmup_steps', type=int, default=200, help="Number of warmup steps")
-    parser.add_argument('--print_steps', type=int, default=40, help="Steps between logging training metrics")
-    
-    # Data settings
-    parser.add_argument('--dataset', type=str, default='News', choices=['News', 'Weibo'], help="Dataset to use")
-    parser.add_argument('--batch_size', type=int, default=8, help="Training batch size")
-    parser.add_argument('--val_batch_size', type=int, default=8, help="Validation batch size")
-    parser.add_argument('--test_batch_size', type=int, default=8, help="Testing batch size")
-    parser.add_argument('--max_len', type=int, default=200, help="Maximum cascade length")
-    parser.add_argument('--preEmbedding', type=bool, default=False, help="Use pre-embedding")
-    parser.add_argument('--biasAttn', type=bool, default=True, help="Use attn bias as influence")
-    parser.add_argument('--mask_rate', type=float, default=0.0, help="Cascade Mask")
-    parser.add_argument('--attn_mask_rate', type=float, default=0.0, help="Cascade Mask")
+    parser.add_argument("--max_epochs", type=int, default=50, help="Number of training epochs")
+    parser.add_argument("--learning_rate", type=float, default=1e-3, help="Initial learning rate")
+    parser.add_argument("--n_warmup_steps", type=int, default=200, help="Number of warmup steps")
+    parser.add_argument("--print_steps", type=int, default=40, help="Steps between logging training metrics")
+    parser.add_argument("--batch_size", type=int, default=8, help="Training batch size")
+    parser.add_argument("--val_batch_size", type=int, default=8, help="Validation batch size")
+    parser.add_argument("--test_batch_size", type=int, default=8, help="Testing batch size")
+    parser.add_argument("--max_len", type=int, default=200, help="Maximum cascade length")
+    parser.add_argument("--mask_rate", type=float, default=0.0, help="Cascade token masking ratio")
+    parser.add_argument("--attn_mask_rate", type=float, default=0.0, help="Random attention-logit masking ratio")
+    parser.add_argument("--early_stop_patience", type=int, default=3, help="Early stopping patience")
 
     # Evaluation settings
-    parser.add_argument('--metric_k', type=List[int], default=[10, 50, 100], help="K values for metrics")
-    
+    parser.add_argument("--metric_k", nargs="+", type=int, default=[10, 50, 100], help="K values for ranking metrics")
+    parser.add_argument("--split_ratio", nargs=3, type=float, default=[0.8, 0.1, 0.1], help="Temporal split ratio train/val/test")
+
     # Checkpoint settings
-    parser.add_argument('--saved_model_path', type=str, default='checkpoint/', help="Path to save models")
-    parser.add_argument('--ckpt_file', type=str, default='checkpoint/model_.bin', help="Checkpoint file path")
-    parser.add_argument('--best_score', type=float, default=0.0, help="Best score threshold for saving")
+    parser.add_argument("--saved_model_path", type=str, default="checkpoint", help="Path to save models")
+    parser.add_argument("--best_score", type=float, default=0.0, help="Best score threshold for saving")
+    parser.add_argument("--load_checkpoint", type=str, default=None, help="Optional checkpoint path override")
+    parser.add_argument("--save_results", action="store_true", help="Persist evaluation metrics as JSON")
 
     return parser.parse_args()
 
@@ -54,45 +66,61 @@ def setup(args: argparse.Namespace) -> logging.Logger:
 
 
 def setup_device(args: argparse.Namespace) -> None:
-    args.device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    args.n_gpu = torch.cuda.device_count()
+    if args.device:
+        args.device = str(args.device)
+    else:
+        args.device = "cuda" if torch.cuda.is_available() else "cpu"
+    args.n_gpu = torch.cuda.device_count() if torch.cuda.is_available() else 0
 
 
 def setup_seed(args: argparse.Namespace) -> None:
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
 
 
 def setup_logging() -> logging.Logger:
     logging.basicConfig(
-        format='%(asctime)s - %(levelname)s - %(message)s',
-        datefmt='%Y-%m-%d %H:%M:%S',
-        level=logging.INFO
+        format="%(asctime)s - %(levelname)s - %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        level=logging.INFO,
     )
     return logging.getLogger(__name__)
 
 
 def setup_dataset(args: argparse.Namespace) -> None:
-    # Dataset size configurations
-    dataset_sizes = {
-        'Weibo': 31061,
-        'News': 10255
-    }
-    
-    if args.dataset not in dataset_sizes:
+    if args.dataset not in DATASET_SIZES:
         raise ValueError(f"Unsupported dataset: {args.dataset}")
 
-    # Add padding tokens [PAD]=0
-    args.user_num = dataset_sizes[args.dataset] + 1
-    
-    # Set dataset paths
-    base_path = f'dataset/{args.dataset}'
-    args.graphPath = f'{base_path}/graph.txt'
-    args.cascade_path = f'{base_path}/cascade_biasatt.json'
-    args.cascade_train_path = f'{base_path}/cascade_train.json'
+    args.user_num = DATASET_SIZES[args.dataset] + 1
+    base_path = Path("dataset") / args.dataset
+    prompt_dir = base_path / "prompt"
+
+    args.base_path = str(base_path)
+    args.graphPath = str(base_path / "graph.txt")
+    args.cooccurrence_path = str(base_path / "cooccurance_edges.txt")
+    args.profile_path = str(base_path / "augmented_user_profile.json")
+    args.filtered_tweets_path = str(base_path / "filtered_tweets.json")
+    args.gt_path = str(base_path / "gt.json")
+    args.prompt_path = str(prompt_dir / "our_path_w_all.json")
+    args.cascade_path = str(base_path / "cascade_biasatt.json")
+    args.cascade_train_path = str(base_path / "cascade_train.json")
+    args.split_file = str(base_path / "temporal_split.json")
+    args.prediction_metrics_path = str(base_path / "prediction_metrics.json")
+    args.structure_metrics_path = str(base_path / "structure_metrics.json")
 
 
-def trans_to_cuda(variable: torch.Tensor) -> torch.Tensor:
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return variable.to(device) if torch.cuda.is_available() else variable
+def trans_to_device(variable: torch.Tensor, device: str) -> torch.Tensor:
+    return variable.to(torch.device(device))
+
+
+def save_json(data, file_path: str) -> None:
+    path = Path(file_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=2)
