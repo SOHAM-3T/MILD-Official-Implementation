@@ -2,7 +2,7 @@ import json
 import random
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -17,9 +17,17 @@ except ImportError:  # pragma: no cover - optional until training deps are insta
 from utils.config import save_json, trans_to_device
 
 
-def parse_time_string(value: str) -> datetime:
-    return datetime.strptime(value, "%Y-%m-%d-%H:%M:%S")
-
+def parse_time_string(value: Union[str, int, float]) -> datetime:
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(float(value))
+    if isinstance(value, str):
+        try:
+            return datetime.strptime(value, "%Y-%m-%d-%H:%M:%S")
+        except ValueError:
+            return datetime.fromtimestamp(float(value))
+    raise TypeError(f"Unsupported timestamp type: {type(value).__name__}")
 
 def cascade_start_time(record: Dict) -> datetime:
     if record.get("timestamp"):

@@ -171,6 +171,65 @@ This includes the model dependencies plus:
 This repository now includes a compatibility shim in
 `Influence_graph_infer/construct_prompt.py`, so prompt construction works with newer `networkx` versions too.
 
+## No-API Workflow
+
+If you want to run the project without any OpenAI API calls, you can use the precomputed
+`cascade_biasatt.json` files already included in the dataset folders.
+
+This is the safest option when:
+
+- you do not want billing risk,
+- you only need the downstream MILD model and evaluation,
+- you want reproducible results for a report or mini-project demo.
+
+What this skips:
+
+- prompt construction for new cascades,
+- LLM inference over prompts,
+- rebuilding `bias_att` from fresh model outputs.
+
+What this still lets you do:
+
+- pretrain the model,
+- fine-tune the model with the shipped influence graph,
+- evaluate structure quality,
+- generate visualizations for your report.
+
+### Direct script order without API calls
+
+For News:
+
+```bash
+python pretrain.py --dataset News --save_results
+python main.py --dataset News --save_results
+python evaluate_structure.py --dataset News
+python visualize_results.py --dataset News
+```
+
+For Weibo:
+
+```bash
+python pretrain.py --dataset Weibo --save_results
+python main.py --dataset Weibo --save_results
+python evaluate_structure.py --dataset Weibo
+python visualize_results.py --dataset Weibo
+```
+
+Generated files:
+
+- `dataset/<DATASET>/prediction_metrics.json`
+- `dataset/<DATASET>/structure_metrics.json`
+- `dataset/<DATASET>/figures/prediction_metrics.png`
+- `dataset/<DATASET>/figures/structure_metrics.png`
+
+If you only need evaluation and figures from an existing checkpoint, you can skip pretraining and run:
+
+```bash
+python main.py --dataset News --save_results
+python evaluate_structure.py --dataset News
+python visualize_results.py --dataset News
+```
+
 ## How to Run the Project
 
 There are two ways to run the repository:
@@ -317,6 +376,12 @@ python runner.py train --dataset News
 python runner.py evaluate-structure --dataset News
 ```
 
+### Visualize saved metrics
+
+```bash
+python runner.py visualize-results --dataset News
+```
+
 ### Full end-to-end pipeline
 
 ```bash
@@ -344,6 +409,7 @@ python Influence_graph_infer/rawlist2attention.py --dataset News
 python pretrain.py --dataset News --save_results
 python main.py --dataset News --save_results
 python evaluate_structure.py --dataset News
+python visualize_results.py --dataset News
 ```
 
 ## Important CLI Arguments

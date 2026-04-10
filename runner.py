@@ -20,6 +20,7 @@ def parse_args():
     subparsers.add_parser("evaluate-structure", parents=[common])
     subparsers.add_parser("evaluate-robustness")
     subparsers.add_parser("evaluate-prediction", parents=[common])
+    subparsers.add_parser("visualize-results", parents=[common])
     subparsers.add_parser("full-pipeline", parents=[common])
 
     return parser.parse_args()
@@ -50,6 +51,8 @@ def main():
         raise ValueError("Use `python evaluate_robustness.py --input <file>` for robustness evaluation inputs.")
     elif args.command == "evaluate-prediction":
         run_module("main.py", *dataset_args, "--max_epochs", "0", "--save_results")
+    elif args.command == "visualize-results":
+        run_module("visualize_results.py", *dataset_args, "--base-dir", args.base_dir)
     elif args.command == "full-pipeline":
         run_module("Influence_graph_infer/construct_prompt.py", *dataset_args, "--base-dir", args.base_dir)
         run_module("Influence_graph_infer/evaluate_prompt.py", *dataset_args, "--base-dir", args.base_dir)
