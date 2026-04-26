@@ -164,6 +164,20 @@ This includes the model dependencies plus:
 - `matplotlib`
 - `textrank4zh`
 
+### Local-model inference dependencies
+
+Install these if you want to replace hosted API calls with a local vLLM server:
+
+```bash
+pip install -r requirements-local-llm.txt
+```
+
+This adds:
+
+- `vllm`
+- `openai`
+- prompt-stage utilities already used by the repo
+
 ## Prompt Construction Compatibility Note
 
 `textrank4zh` still uses the older `networkx.from_numpy_matrix` API, which was removed in `networkx` 3.x.
@@ -229,6 +243,186 @@ python main.py --dataset News --save_results
 python evaluate_structure.py --dataset News
 python visualize_results.py --dataset News
 ```
+
+## Local Model Workflow for Azure ML
+
+This repository now supports a fully local inference path that replaces hosted OpenAI
+calls with a local OpenAI-compatible server.
+
+The local workflow keeps the rest of the pipeline unchanged:
+
+1. `construct_prompt.py` builds prompts.
+2. `evaluate_prompt.py` sends those prompts to a local vLLM server.
+3. `rawlist2attention.py` converts model outputs into `cascade_biasatt.json`.
+4. The usual binary or weighted downstream training pipeline runs unchanged.
+
+This is the recommended workflow when:
+
+- your mentor wants local-model inference instead of hosted API usage,
+- you have an Azure ML GPU instance,
+- you want reproducible, fully offline prompt inference after model download.
+
+### Recommended local models
+
+For this project, the prompts are short enough that a 16k serving window is sufficient.
+The default local backend is therefore tuned for strong instruction-following quality
+rather than extreme long-context support.
+
+Recommended model tiers:
+
+- `Qwen/Qwen2.5-32B-Instruct-AWQ`
+  - preferred on 48GB-class GPUs
+- `Qwen/Qwen2.5-14B-Instruct-AWQ`
+  - safer fallback on 24GB-class GPUs
+
+Both models are served through `vllm` using its OpenAI-compatible HTTP interface, which
+lets the repository keep using the official `openai` Python client without a pipeline rewrite.
+
+### Launch the local server on Azure ML
+
+Use the provided launcher script:
+
+```bash
+bash scripts/serve_local_llm.sh 24gb
+```
+
+For a larger GPU profile:
+
+```bash
+bash scripts/serve_local_llm.sh 48gb
+```
+
+This starts a local server at:
+
+- `http://127.0.0.1:8000/v1`
+
+with default settings:
+
+- API key: `local-token`
+- generation config: `vllm`
+- max model length: `16384`
+
+You can also override the model explicitly:
+
+```bash
+bash scripts/serve_local_llm.sh 24gb Qwen/Qwen2.5-14B-Instruct-AWQ
+```
+
+### Run local prompt inference
+
+Once the server is running, execute:
+
+```bash
+python Influence_graph_infer/evaluate_prompt.py --dataset News --backend local-vllm --resume
+```
+
+Default local-vLLM behavior:
+
+- base URL: `http://127.0.0.1:8000/v1`
+- API key: `local-token`
+- model: `Qwen/Qwen2.5-14B-Instruct-AWQ`
+- temperature: `0.0`
+- max output tokens: `256`
+- request timeout: `300`
+
+Useful local-inference flags:
+
+- `--model`
+  - override the served model name reported to the client
+- `--save-every N`
+  - periodically save partial outputs during long runs
+- `--resume`
+  - continue a partially completed run without recomputing finished cascades
+- `--max-cascades N`
+  - smoke-test a small subset before a full run
+- `--start-cascade IDX` and `--end-cascade IDX`
+  - slice the dataset for debugging
+- `--allow-fallback`
+  - use timeline-based fallback edges if a local request fails
+- `--fail-fast`
+  - stop immediately on the first request error instead of recording it and continuing
+
+Example smoke test:
+
+```bash
+python Influence_graph_infer/evaluate_prompt.py --dataset News --backend local-vllm --max-cascades 5 --save-every 1
+```
+
+### Convert local outputs into `bias_att`
+
+After local prompt inference completes:
+
+```bash
+python Influence_graph_infer/rawlist2attention.py --dataset News
+```
+
+This produces:
+
+- `dataset/<DATASET>/cascade_biasatt.json`
+
+The output format is unchanged, so all downstream binary and weighted MILD experiments
+continue to work exactly as before.
+
+### Continue with binary or weighted MILD
+
+Binary MILD:
+
+```bash
+python pretrain.py --dataset News --bias_mode binary --save_results
+python main.py --dataset News --bias_mode binary --save_results
+python evaluate_structure.py --dataset News --bias-mode binary
+```
+
+Weighted MILD:
+
+```bash
+python build_weighted_bias.py --dataset News
+python pretrain.py --dataset News --bias_mode weighted --save_results
+python main.py --dataset News --bias_mode weighted --save_results
+python evaluate_structure.py --dataset News --bias-mode weighted
+```
+
+Comparison plots:
+
+```bash
+python visualize_results.py --dataset News --compare-bias-modes
+```
+
+### Mentor-facing comparison protocol
+
+To compare hosted inference against local inference fairly, use the same dataset splits
+and downstream evaluation steps for both.
+
+For each dataset, keep:
+
+- hosted or existing baseline `prompt_with_outputs.json`
+- local-model `prompt_with_outputs.json`
+- corresponding `cascade_biasatt.json`
+- binary prediction results
+- weighted prediction results
+- structure metrics
+- comparison figures
+
+This lets you report:
+
+- hosted vs local edge-generation behavior
+- binary vs weighted performance under local inference
+- News vs Weibo dataset sensitivity under the same local-model setup
+
+### Local-model limitations
+
+The local path is designed to be minimally disruptive to the repo, so it keeps the
+same prompt contract and the same output parser.
+
+That means:
+
+- the model is still expected to return `[[src, tgt], ...]`
+- output parsing remains conservative
+- direct `transformers` inference is not implemented in v1
+- vLLM server-side batching is preferred over client-side parallel requests
+
+If a future local model tends to wrap outputs with extra prose, strengthen the prompt
+contract first before redesigning downstream parsing.
 
 ## Weighted Influence Bias Workflow
 
@@ -563,7 +757,7 @@ Output:
 
 ### B. Run LLM inference
 
-Set your API key first.
+Hosted API path:
 
 PowerShell:
 
@@ -580,6 +774,13 @@ python Influence_graph_infer/evaluate_prompt.py --dataset News
 Output:
 
 - `dataset/<DATASET>/prompt/prompt_with_outputs.json`
+
+Local vLLM path:
+
+```bash
+bash scripts/serve_local_llm.sh 24gb
+python Influence_graph_infer/evaluate_prompt.py --dataset News --backend local-vllm --resume
+```
 
 ### C. Build `bias_att` edges
 
@@ -652,6 +853,12 @@ python runner.py construct-prompts --dataset News
 
 ```bash
 python runner.py run-llm --dataset News
+```
+
+### Run local LLM inference
+
+```bash
+python runner.py run-llm-local --dataset News --resume
 ```
 
 ### Build bias attention

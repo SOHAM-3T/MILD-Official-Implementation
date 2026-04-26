@@ -36,6 +36,10 @@ def inference(args, model, dataloader, graph, user_embedding):
 
 def train(args):
     global best_scores
+    # During pretraining, disable bias attention so the model learns basic user
+    # representations first.  Fine-tuning (main.py) will re-enable it.
+    original_biasAttn = args.biasAttn
+    args.biasAttn = False
     train_dataloader, val_dataloader, test_dataloader = pretrain_dataloaders(args)
     graph = load_social_graph(args)
     if graph is not None:
@@ -98,8 +102,16 @@ def train(args):
     for metric, value in test_scores.items():
         print(f" {metric} {value}")
 
+    # Restore original biasAttn setting
+    args.biasAttn = original_biasAttn
+
     if args.save_results:
-        save_json({"bias_mode": args.bias_mode, "validation_best": best_scores, "test": test_scores}, args.prediction_metrics_path)
+        save_json({
+            "bias_mode": args.bias_mode,
+            "pretrain_source": args.pretrain_source,
+            "validation_best": best_scores,
+            "test": test_scores,
+        }, args.prediction_metrics_path)
 
 
 def main():

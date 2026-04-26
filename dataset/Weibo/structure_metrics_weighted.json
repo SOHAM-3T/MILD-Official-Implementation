@@ -3,7 +3,7 @@
   "diffusion_pathway_accuracy": 0.553590309929333,
   "key_interaction_accuracy": 0.8541666666666666,
   "graph_distance": {
-    "mean": 0.8712594144874148,
+    "mean": 0.8712594141863813,
     "count": 198,
     "close_fraction": 0.005050505050505051
   },

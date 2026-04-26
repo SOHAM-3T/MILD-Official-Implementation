@@ -74,7 +74,8 @@ def load_records(data_path: str) -> List[Dict]:
 
 
 def pretrain_dataloaders(args):
-    dataset = CascadeData(args, args.cascade_train_path)
+    data_path = getattr(args, "pretrain_data_path", args.cascade_train_path)
+    dataset = CascadeData(args, data_path)
     split_indices = temporal_split_indices(dataset.cascade_data, args.split_ratio)
     save_temporal_split(args, split_indices)
 

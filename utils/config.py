@@ -33,6 +33,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--bias_mode", type=str, default="binary", choices=["binary", "weighted"], help="Bias source mode")
     parser.add_argument("--weighted_cascade_path", type=str, default=None, help="Optional weighted cascade file override")
     parser.add_argument("--results_suffix", type=str, default=None, help="Optional suffix override for metrics outputs")
+    parser.add_argument("--pretrain_source", type=str, default="train", choices=["train", "biasatt"],
+                        help="Data source for pretraining: 'train' uses cascade_train.json, 'biasatt' uses cascade_biasatt.json (matches fine-tuning data)")
 
     # Training settings
     parser.add_argument("--max_epochs", type=int, default=50, help="Number of training epochs")
@@ -115,6 +117,15 @@ def setup_dataset(args: argparse.Namespace) -> None:
     args.default_weighted_cascade_path = str(base_path / "cascade_biasatt_weighted.json")
     args.weighted_cascade_path = args.weighted_cascade_path or args.default_weighted_cascade_path
     args.cascade_train_path = str(base_path / "cascade_train.json")
+    # When pretrain_source is 'biasatt', pretraining uses the same cascades as fine-tuning
+    # to avoid the data-mismatch problem where pretrained embeddings don't transfer.
+    if args.pretrain_source == "biasatt":
+        if args.bias_mode == "weighted":
+            args.pretrain_data_path = args.weighted_cascade_path
+        else:
+            args.pretrain_data_path = args.cascade_path
+    else:
+        args.pretrain_data_path = args.cascade_train_path
     args.split_file = str(base_path / "temporal_split.json")
     suffix = args.results_suffix or args.bias_mode
     args.prediction_metrics_path = str(base_path / f"prediction_metrics_{suffix}.json")
