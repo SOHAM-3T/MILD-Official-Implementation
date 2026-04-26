@@ -230,6 +230,308 @@ python evaluate_structure.py --dataset News
 python visualize_results.py --dataset News
 ```
 
+## Weighted Influence Bias Workflow
+
+This repository now supports an offline improved MILD variant that preserves the original
+four factors and upgrades the binary `bias_att` graph into a weighted influence bias.
+The goal is not to replace the original MILD formulation, but to extend it with
+interpretable edge-strength modeling that does not require any new API calls.
+
+### Original factors preserved
+
+The weighted variant explicitly keeps the four original MILD cues:
+
+- timeline order
+  - still acts as a hard causal constraint because a later user cannot influence an earlier one
+- potential influence path
+  - still comes from the original `bias_att` candidate edges shipped with the repository
+- user influence and activity profile
+  - reused through offline profile-derived weighting
+- user reply content
+  - reused through offline text-derived features
+
+In other words, the weighted model preserves the original MILD graph structure and
+changes how strongly each already-inferred edge contributes inside the attention bias.
+
+### Novel contribution
+
+The main contribution of this extension is an offline, interpretable, and reproducible
+weighted influence bias:
+
+- it preserves the original LLM-derived edge set rather than inferring a completely new graph
+- it enriches every existing edge with explicit temporal, textual, and profile-aware signals
+- it remains fully runnable without any further OpenAI API usage
+- it enables direct binary-vs-weighted comparisons on both prediction and structure metrics
+
+This makes the extension suitable for an academic mini-project because it adds a
+clear methodological improvement while keeping the original MILD pipeline intact.
+
+### Method overview
+
+The new script `build_weighted_bias.py` reads:
+
+- `dataset/<DATASET>/cascade_biasatt.json`
+- `dataset/<DATASET>/filtered_tweets.json`
+- `dataset/<DATASET>/augmented_user_profile.json`
+
+and writes:
+
+- `dataset/<DATASET>/cascade_biasatt_weighted.json`
+
+Each output record preserves:
+
+- `cascade`
+- `timestamp`
+- `prompt`
+- `bias_att`
+- `gt`
+
+and adds:
+
+- `bias_att_weighted`
+- `bias_metadata`
+
+Each weighted edge stores:
+
+- `src`
+- `tgt`
+- `weight`
+- `features`
+
+The candidate edge set is restricted to the original `bias_att` edges. In v1, the
+weighted model does not add new candidate edges; it only reweights the existing ones.
+
+### Weighted edge factors
+
+For every directed edge `src -> tgt` already present in `bias_att`, the repository
+computes the following feature values.
+
+#### 1. `topology_prior`
+
+- value: always `1.0`
+- role: preserve the original MILD structural prior
+
+This factor ensures that the weighted model remains anchored to the original inferred
+edge set rather than drifting away from the base graph.
+
+#### 2. `temporal_gap_score`
+
+- source: user timestamps inside the cascade
+- intuition: earlier reactions that happen closer in time are often more likely to reflect influence
+
+Let:
+
+- `delta_seconds = timestamp(tgt) - timestamp(src)`
+- `max_positive_delta = max(timestamp) - min(timestamp)` within the cascade
+
+Then:
+
+- if `delta_seconds <= 0`, `temporal_gap_score = 0`
+- otherwise:
+  - `temporal_gap_score = 1 - log(1 + delta_seconds) / log(1 + max_positive_delta)`
+
+This inverse log scaling gives higher scores to short delays and lower scores to very
+long delays while keeping the result within `[0, 1]`.
+
+#### 3. `sentiment_alignment_score`
+
+- source: user comment text
+- intuition: users with similarly aligned reactions may be more likely to participate
+  in the same diffusion thread
+
+The implementation uses a lightweight rule-based sentiment polarity function:
+
+- positive lexicon terms such as support/agreement words increase polarity
+- negative lexicon terms such as opposition/anger words decrease polarity
+- repost markers add a small positive offset
+- the polarity is clipped to `[-1, 1]`
+
+For two users:
+
+- `alignment = 1 - abs(polarity(src) - polarity(tgt)) / 2`
+
+This gives:
+
+- `1.0` when both users have identical polarity
+- smaller values when their polarity differs
+
+This is intentionally lightweight and transparent rather than LLM-based.
+
+#### 4. `content_similarity_score`
+
+- source: user comment text
+- intuition: lexical overlap can indicate similar topic focus or direct response linkage
+
+The implementation:
+
+- tokenizes text with `jieba`
+- removes trivial punctuation and empty tokens
+- converts tokens to sets
+- computes Jaccard similarity:
+  - `|A intersect B| / |A union B|`
+
+If either side has no usable tokens, the score becomes `0`.
+
+#### 5. `profile_affinity_score`
+
+- source: `augmented_user_profile.json`
+- intuition: users with higher influence ability and activity level may contribute more
+  strongly to diffusion
+
+The profile categories are mapped to ordinal normalized values:
+
+- `low -> 0.00`
+- `relatively low -> 0.25`
+- `medium -> 0.50`
+- `relatively high -> 0.75`
+- `high -> 1.00`
+
+For each source user:
+
+- `profile_affinity_score = (influence_ability + active_level) / 2`
+
+If a profile value is missing or unknown, the implementation defaults to `0.5`.
+
+### Final weighted fusion
+
+After computing the per-edge features, the final edge weight is:
+
+- `weight = 0.35 * topology_prior`
+- `+ 0.30 * temporal_gap_score`
+- `+ 0.20 * sentiment_alignment_score`
+- `+ 0.10 * content_similarity_score`
+- `+ 0.05 * profile_affinity_score`
+
+The final value is clamped to `[0, 1]`.
+
+These coefficients intentionally keep the original MILD structure dominant while still
+allowing temporal, textual, and profile-aware refinements to influence the final bias.
+
+### What the feature contribution plot means
+
+The figure `weighted_feature_contribution.png` is best interpreted as a feature-signal
+summary rather than a learned attribution map.
+
+It shows the average per-edge feature values stored in `bias_att_weighted`, not a
+post-hoc explanation from the neural model.
+
+That means:
+
+- a high `topology_prior` value is expected because it is fixed to `1.0`
+- a high `temporal_gap_score` indicates many edges connect users who act close in time
+- a high `sentiment_alignment_score` indicates users often react with similar polarity
+- a low `content_similarity_score` indicates little lexical overlap between connected users
+- a high `profile_affinity_score` indicates many source users have moderate-to-high
+  influence/activity labels
+
+In a report, this figure should be described as:
+
+- average feature strength
+- feature signal distribution
+- or weighted-bias feature profile
+
+It should not be described as a trained causal contribution estimate.
+
+### Academic interpretation
+
+This extension supports the following research-style framing:
+
+- baseline MILD uses binary inferred influence edges
+- the proposed method preserves the same edge set but models edge strength explicitly
+- the weighted bias allows us to test whether interpretable offline signals improve
+  downstream diffusion prediction without changing the original candidate graph
+
+This is useful academically because it separates two questions:
+
+1. Is the inferred edge set reasonable?
+2. Given that edge set, does weighting the edges improve prediction or structure?
+
+### Recommended experimental protocol
+
+For a clean comparison, run both:
+
+- binary MILD
+- weighted MILD
+
+and report:
+
+- `Hit@K`
+- `MAP@K`
+- diffusion pathway accuracy
+- key interaction accuracy
+- graph distance statistics
+
+This makes it possible to discuss:
+
+- prediction quality
+- structural faithfulness
+- dataset-specific behavior
+
+### Build weighted influence edges
+
+```bash
+python build_weighted_bias.py --dataset News
+```
+
+Output:
+
+- `dataset/<DATASET>/cascade_biasatt_weighted.json`
+
+### Train baseline binary MILD
+
+```bash
+python pretrain.py --dataset News --bias_mode binary --save_results
+python main.py --dataset News --bias_mode binary --save_results
+python evaluate_structure.py --dataset News --bias-mode binary
+```
+
+Outputs:
+
+- `dataset/<DATASET>/prediction_metrics_binary.json`
+- `dataset/<DATASET>/structure_metrics_binary.json`
+
+### Train weighted MILD
+
+```bash
+python pretrain.py --dataset News --bias_mode weighted --save_results
+python main.py --dataset News --bias_mode weighted --save_results
+python evaluate_structure.py --dataset News --bias-mode weighted
+```
+
+Outputs:
+
+- `dataset/<DATASET>/prediction_metrics_weighted.json`
+- `dataset/<DATASET>/structure_metrics_weighted.json`
+
+### Generate comparison figures
+
+```bash
+python visualize_results.py --dataset News --compare-bias-modes
+```
+
+This generates:
+
+- `prediction_comparison_binary_vs_weighted.png`
+- `structure_comparison_binary_vs_weighted.png`
+- `weighted_feature_contribution.png`
+
+### Limitations and future work
+
+The current implementation is intentionally conservative.
+
+- It reweights only the original `bias_att` edges and does not propose new candidate edges.
+- Sentiment is rule-based, so it is transparent and cheap but not deeply semantic.
+- Content similarity is lexical rather than embedding-based.
+- The same fusion weights are used across datasets, so the method may behave differently
+  on News and Weibo.
+
+Natural future extensions would be:
+
+- dataset-specific coefficient tuning
+- stance-aware or embedding-based semantic similarity
+- learning the fusion weights automatically
+- expanding from edge reweighting to candidate edge discovery
+
 ## How to Run the Project
 
 There are two ways to run the repository:
@@ -380,6 +682,12 @@ python runner.py evaluate-structure --dataset News
 
 ```bash
 python runner.py visualize-results --dataset News
+```
+
+### Build weighted bias
+
+```bash
+python runner.py build-weighted-bias --dataset News
 ```
 
 ### Full end-to-end pipeline

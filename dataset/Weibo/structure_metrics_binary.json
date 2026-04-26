@@ -1,0 +1,11 @@
+{
+  "bias_mode": "binary",
+  "diffusion_pathway_accuracy": 0.5631688539906357,
+  "key_interaction_accuracy": 0.9375,
+  "graph_distance": {
+    "mean": 0.871083379983902,
+    "count": 200,
+    "close_fraction": 0.005
+  },
+  "num_records": 200
+}

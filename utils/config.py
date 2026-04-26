@@ -30,6 +30,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--alpha", type=float, default=1.0, help="Influence-bias strength in attention logits")
     parser.add_argument("--preEmbedding", action="store_true", help="Use externally supplied user embeddings")
     parser.add_argument("--biasAttn", type=lambda x: str(x).lower() != "false", default=True, help="Use influence bias in attention")
+    parser.add_argument("--bias_mode", type=str, default="binary", choices=["binary", "weighted"], help="Bias source mode")
+    parser.add_argument("--weighted_cascade_path", type=str, default=None, help="Optional weighted cascade file override")
+    parser.add_argument("--results_suffix", type=str, default=None, help="Optional suffix override for metrics outputs")
 
     # Training settings
     parser.add_argument("--max_epochs", type=int, default=50, help="Number of training epochs")
@@ -109,10 +112,13 @@ def setup_dataset(args: argparse.Namespace) -> None:
     args.gt_path = str(base_path / "gt.json")
     args.prompt_path = str(prompt_dir / "our_path_w_all.json")
     args.cascade_path = str(base_path / "cascade_biasatt.json")
+    args.default_weighted_cascade_path = str(base_path / "cascade_biasatt_weighted.json")
+    args.weighted_cascade_path = args.weighted_cascade_path or args.default_weighted_cascade_path
     args.cascade_train_path = str(base_path / "cascade_train.json")
     args.split_file = str(base_path / "temporal_split.json")
-    args.prediction_metrics_path = str(base_path / "prediction_metrics.json")
-    args.structure_metrics_path = str(base_path / "structure_metrics.json")
+    suffix = args.results_suffix or args.bias_mode
+    args.prediction_metrics_path = str(base_path / f"prediction_metrics_{suffix}.json")
+    args.structure_metrics_path = str(base_path / f"structure_metrics_{suffix}.json")
 
 
 def trans_to_device(variable: torch.Tensor, device: str) -> torch.Tensor:

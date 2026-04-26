@@ -1,0 +1,11 @@
+{
+  "bias_mode": "weighted",
+  "diffusion_pathway_accuracy": 0.49642975394968875,
+  "key_interaction_accuracy": 1.0,
+  "graph_distance": {
+    "mean": 0.7311532076469249,
+    "count": 177,
+    "close_fraction": 0.12994350282485875
+  },
+  "num_records": 180
+}

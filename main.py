@@ -71,7 +71,7 @@ def train(args):
     best_score = args.best_score
     best_scores = {}
     no_improve_count = 0
-    fine_tuned_path = os.path.join(args.saved_model_path, f"{args.dataset}_finetuned.bin")
+    fine_tuned_path = os.path.join(args.saved_model_path, f"{args.dataset}_{args.bias_mode}_finetuned.bin")
     start_time = time.time()
 
     for epoch in range(args.max_epochs):
@@ -124,6 +124,7 @@ def train(args):
     if args.save_results:
         save_json(
             {
+                "bias_mode": args.bias_mode,
                 "initial": baseline_scores,
                 "validation_best": best_scores,
                 "test": test_scores,
