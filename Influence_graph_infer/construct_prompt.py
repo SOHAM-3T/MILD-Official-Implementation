@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Dict, List
 
 import networkx as nx
+from utils.influence_features import seconds_between, sentiment_label
 
 if not hasattr(nx, "from_numpy_matrix") and hasattr(nx, "from_numpy_array"):
     # textrank4zh still calls the removed NetworkX 2.x API.
@@ -29,6 +30,7 @@ def parse_args():
         default="auto",
         help="Path expansion strategy. 'shortest' is the safest option for large cascades.",
     )
+    parser.add_argument("--enrich-prompts", action="store_true", help="Append temporal-gap and sentiment summaries to prompt text")
     parser.add_argument("--output", default=None, help="Output prompt file path override")
     return parser.parse_args()
 
@@ -182,7 +184,18 @@ def cascade_content(data: Dict, max_cascade_len: int):
     return users, timestamps, user_content
 
 
-def construct_prompt_records(users, name_id_dict, user_content, paths, profile):
+def format_temporal_gap_summary(path: List[str], timestamp_lookup: Dict[str, str]) -> str:
+    segments = []
+    for src, tgt in zip(path, path[1:]):
+        if src not in timestamp_lookup or tgt not in timestamp_lookup:
+            continue
+        delta_seconds = max(0.0, seconds_between(timestamp_lookup[src], timestamp_lookup[tgt]))
+        minutes = round(delta_seconds / 60.0, 2)
+        segments.append(f"{src}->{tgt}: {minutes} minutes")
+    return "; ".join(segments)
+
+
+def construct_prompt_records(users, name_id_dict, user_content, paths, profile, timestamp_lookup, enrich_prompts: bool):
     prompt_records = []
     str_users = [str(user) for user in users]
 
@@ -199,7 +212,16 @@ def construct_prompt_records(users, name_id_dict, user_content, paths, profile):
         prompt += "Comments published by each user: "
         for node in path:
             content = extract_key_sentence(user_content.get(node, ""), name_id_dict)
-            prompt += f"{node}: \"{content}\". "
+            if enrich_prompts:
+                label = sentiment_label(user_content.get(node, ""))
+                prompt += f"{node}: \"{content}\" [sentiment: {label}]. "
+            else:
+                prompt += f"{node}: \"{content}\". "
+
+        if enrich_prompts:
+            temporal_summary = format_temporal_gap_summary(path, timestamp_lookup)
+            if temporal_summary:
+                prompt += f" Temporal gaps along the path: {temporal_summary}. "
 
         prompt_records.append(
             {
@@ -220,6 +242,7 @@ def construct_prompt_dataset(
     dense_graph_cutoff: int,
     length_threshold: int,
     path_strategy: str,
+    enrich_prompts: bool,
 ):
     output = []
     name_id_dict = profile_name_to_id(profile)
@@ -238,7 +261,8 @@ def construct_prompt_dataset(
         if not paths:
             paths = split_path(cascade_user_ids[:max_cascade_len])
 
-        prompt_records = construct_prompt_records(users, name_id_dict, user_content, paths, profile)
+        timestamp_lookup = {str(user): timestamps[idx] for idx, user in enumerate(users[: len(timestamps)])}
+        prompt_records = construct_prompt_records(users, name_id_dict, user_content, paths, profile, timestamp_lookup, enrich_prompts)
         output.append(
             {
                 "cascade": users,
@@ -271,6 +295,7 @@ def main():
         dense_graph_cutoff=args.dense_graph_cutoff,
         length_threshold=args.path_length_threshold,
         path_strategy=path_strategy,
+        enrich_prompts=args.enrich_prompts,
     )
 
     with output_path.open("w", encoding="utf-8") as handle:

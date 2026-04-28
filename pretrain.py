@@ -99,7 +99,7 @@ def train(args):
         print(f" {metric} {value}")
 
     if args.save_results:
-        save_json({"validation_best": best_scores, "test": test_scores}, args.prediction_metrics_path)
+        save_json({"bias_mode": args.bias_mode, "validation_best": best_scores, "test": test_scores}, args.prediction_metrics_path)
 
 
 def main():

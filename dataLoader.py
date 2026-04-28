@@ -2,7 +2,7 @@ import json
 import random
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -14,26 +14,15 @@ try:
 except ImportError:  # pragma: no cover - optional until training deps are installed
     Data = None
 
+from utils.influence_features import parse_timestamp
 from utils.config import save_json, trans_to_device
 
 
-def parse_time_string(value: Union[str, int, float]) -> datetime:
-    if isinstance(value, datetime):
-        return value
-    if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(float(value))
-    if isinstance(value, str):
-        try:
-            return datetime.strptime(value, "%Y-%m-%d-%H:%M:%S")
-        except ValueError:
-            return datetime.fromtimestamp(float(value))
-    raise TypeError(f"Unsupported timestamp type: {type(value).__name__}")
-
 def cascade_start_time(record: Dict) -> datetime:
     if record.get("timestamp"):
-        return parse_time_string(record["timestamp"][0])
+        return parse_timestamp(record["timestamp"][0])
     if record.get("post time"):
-        return parse_time_string(record["post time"])
+        return parse_timestamp(record["post time"])
     raise ValueError("Unable to infer cascade start time")
 
 
@@ -101,7 +90,8 @@ def pretrain_dataloaders(args):
 
 
 def tuning_dataloaders(args):
-    dataset = CascadeData(args, args.cascade_path)
+    cascade_path = args.weighted_cascade_path if args.bias_mode == "weighted" else args.cascade_path
+    dataset = CascadeData(args, cascade_path)
     split_indices = temporal_split_indices(dataset.cascade_data, args.split_ratio)
     save_temporal_split(args, split_indices)
 
@@ -153,7 +143,8 @@ def process_batch(args, data: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, ..
 
 def get_attn_matrix(data: Dict, max_len: int, device: Optional[torch.device] = None) -> torch.Tensor:
     attn_matrix = torch.zeros((max_len, max_len), dtype=torch.float, device=device or torch.device("cpu"))
-    bias_att = data.get("bias_att")
+    weighted_edges = data.get("bias_att_weighted")
+    bias_att = weighted_edges if weighted_edges else data.get("bias_att")
     if not bias_att:
         return attn_matrix
 
@@ -162,13 +153,20 @@ def get_attn_matrix(data: Dict, max_len: int, device: Optional[torch.device] = N
         cascade = cascade + [0] * (max_len - len(cascade))
 
     lookup = {str(pid): idx for idx, pid in enumerate(cascade)}
-    for src, tgt in bias_att:
-        src_id = str(src)
-        tgt_id = str(tgt)
+    for edge in bias_att:
+        if isinstance(edge, dict):
+            src_id = str(edge.get("src"))
+            tgt_id = str(edge.get("tgt"))
+            weight = float(edge.get("weight", 0.0))
+        else:
+            src, tgt = edge
+            src_id = str(src)
+            tgt_id = str(tgt)
+            weight = 1.0
         if src_id in lookup and tgt_id in lookup:
             i = lookup[src_id]
             j = lookup[tgt_id]
-            attn_matrix[j, i] = 1.0
+            attn_matrix[j, i] = max(attn_matrix[j, i].item(), weight)
     return attn_matrix
 
 
